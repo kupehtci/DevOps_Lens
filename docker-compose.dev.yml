@@ -1,0 +1,7 @@
+# Desarrollo: expone backend y PostgreSQL al host para usar `npm run dev` en frontend/.
+# docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db backend
+services:
+  db:
+    ports: ["5433:5432"]
+  backend:
+    ports: ["5080:8080"]

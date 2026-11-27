@@ -1,0 +1,73 @@
+namespace AdoLens.Api.Models;
+
+// ---------- Auth ----------
+public record RegisterRequest(string Email, string DisplayName, string Password);
+public record LoginRequest(string Email, string Password);
+public record UserDto(Guid Id, string Email, string DisplayName);
+
+// ---------- Organizaciones ----------
+public record CreateOrganizationRequest(string Name, string? DisplayName, string Pat, DateTime? PatExpiresAt, string? Color);
+public record UpdateOrganizationRequest(string? DisplayName, string? Pat, DateTime? PatExpiresAt, string? Color);
+public record OrganizationDto(
+    Guid Id, string Name, string? DisplayName, string PatHint, DateTime? PatExpiresAt, string? Color,
+    DateTime CreatedAt, DateTime? LastValidatedAt, bool IsValid, string? LastError);
+
+/// <summary>Referencia ligera a la organización de la que procede un dato.</summary>
+public record OrgRef(Guid Id, string Name, string Label, string? Color);
+
+/// <summary>Resultado agregado: datos + errores por organización (una org caída no rompe el resto).</summary>
+public record Aggregated<T>(List<T> Items, List<OrgError> Errors);
+public record OrgError(OrgRef Org, string Message);
+
+// ---------- Proyectos ----------
+public record ProjectDto(OrgRef Org, string Id, string Name, string? Description, string? State,
+    string? Visibility, DateTime? LastUpdateTime, string Url);
+
+// ---------- Agentes ----------
+public record AgentPoolDto(OrgRef Org, int Id, string Name, bool IsHosted, List<AgentDto> Agents,
+    List<JobRequestDto> Jobs);
+public record AgentDto(int Id, string Name, string Status, bool Enabled, string? Version, string? OsDescription,
+    JobRequestDto? CurrentJob, DateTime? LastJobFinished, string? LastJobResult);
+public record JobRequestDto(long RequestId, string? PlanType, string? DefinitionName, string? OwnerName,
+    string? Url, string? AgentName, DateTime? QueueTime, DateTime? AssignTime, DateTime? FinishTime,
+    string? Result, string State);
+
+// ---------- Ejecuciones ----------
+public record RunDto(OrgRef Org, string? ProjectId, string ProjectName, int Id, string BuildNumber, int DefinitionId,
+    string DefinitionName, string Status, string? Result, DateTime? QueueTime, DateTime? StartTime,
+    DateTime? FinishTime, string? SourceBranch, string? RequestedFor, string? Reason, string Url);
+
+// ---------- Analíticas ----------
+public record AnalyticsDto(
+    int Days, int Total, int Succeeded, int Failed, int PartiallySucceeded, int Canceled, double SuccessRate,
+    double AvgDurationMinutes, double AvgQueueMinutes,
+    List<OrgStatDto> ByOrg, List<DayStatDto> ByDay,
+    int[][] HourHeatmap, int[][] HourHeatmapFailed,
+    List<PipelineStatDto> TopFailing, List<PipelineStatDto> CurrentlyBroken,
+    List<PipelineStatDto> MostActive, List<PipelineStatDto> Slowest, List<ProjectStatDto> ByProject,
+    List<RunDto> RecentFailures, List<OrgError> Errors);
+public record OrgStatDto(OrgRef Org, int Total, int Succeeded, int Failed, double SuccessRate);
+public record ProjectStatDto(OrgRef Org, string? ProjectId, string ProjectName, int Total, int Succeeded, int Failed, double SuccessRate);
+public record DayStatDto(string Date, int Succeeded, int Failed, int Other, double AvgDurationMinutes, double AvgQueueMinutes);
+public record PipelineStatDto(OrgRef Org, string? ProjectId, string ProjectName, int DefinitionId, string DefinitionName,
+    int Runs, int Failed, double FailureRate, double AvgDurationMinutes, double AvgQueueMinutes, string? LastResult,
+    DateTime? LastRun, string? LastUrl, string? LastRequestedFor);
+
+// ---------- Administradores de proyecto ----------
+public record ProjectAdminDto(string DisplayName, string? Email, string? PrincipalName, string Kind, string? ViaGroup);
+
+// ---------- Usuarios ----------
+public record DevOpsUserDto(OrgRef Org, string Id, string DisplayName, string? Email, string? PrincipalName,
+    string? Origin, string? AccessLevel, string? LicenseStatus, DateTime? LastAccessedDate, DateTime? DateCreated,
+    string? Descriptor);
+public record UserDetailDto(DevOpsUserDto User, List<ProjectAccessDto> Projects, List<GroupDto> OrgGroups,
+    List<string> Warnings);
+public record ProjectAccessDto(string? ProjectId, string ProjectName, string? EntitlementGroup,
+    string? AssignmentSource, List<GroupDto> Groups);
+public record GroupDto(string Descriptor, string DisplayName, string? PrincipalName, string? Description,
+    bool Direct, string? ViaGroup);
+
+// ---------- Overview ----------
+public record OverviewDto(List<OrgOverviewDto> Orgs);
+public record OrgOverviewDto(OrgRef Org, bool Ok, string? Error, int Projects, int AgentsOnline, int AgentsOffline,
+    int AgentsBusy, int RunningJobs, int QueuedJobs, DateTime? PatExpiresAt);

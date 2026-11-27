@@ -1,0 +1,129 @@
+// Cliente HTTP y tipos compartidos con el backend (/api, cookie de sesión HttpOnly).
+
+export class ApiError extends Error {
+  status: number
+  errors?: Record<string, string[]>
+  constructor(status: number, message: string, errors?: Record<string, string[]>) {
+    super(message)
+    this.status = status
+    this.errors = errors
+  }
+}
+
+async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method,
+    credentials: 'include',
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  if (res.status === 204) return undefined as T
+  const text = await res.text()
+  const data = text ? JSON.parse(text) : undefined
+  if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/')) window.dispatchEvent(new Event('adolens:unauthorized'))
+    const errors = data?.errors as Record<string, string[]> | undefined
+    const msg =
+      (errors && Object.values(errors).flat().join(' ')) ||
+      data?.detail ||
+      data?.title ||
+      (res.status === 429 ? 'Demasiados intentos, espera un minuto.' : `Error ${res.status}`)
+    throw new ApiError(res.status, msg, errors)
+  }
+  return data as T
+}
+
+export const api = {
+  get: <T>(url: string) => request<T>('GET', url),
+  post: <T>(url: string, body?: unknown) => request<T>('POST', url, body ?? {}),
+  put: <T>(url: string, body?: unknown) => request<T>('PUT', url, body ?? {}),
+  del: <T>(url: string) => request<T>('DELETE', url),
+}
+
+export const withOrg = (url: string, orgId: string | null, extra: Record<string, string | number> = {}) => {
+  const p = new URLSearchParams()
+  if (orgId) p.set('orgId', orgId)
+  Object.entries(extra).forEach(([k, v]) => p.set(k, String(v)))
+  const qs = p.toString()
+  return qs ? `${url}?${qs}` : url
+}
+
+// ---------- Tipos ----------
+export interface User { id: string; email: string; displayName: string }
+
+export interface Organization {
+  id: string; name: string; displayName?: string | null; patHint: string; patExpiresAt?: string | null
+  color?: string | null; createdAt: string; lastValidatedAt?: string | null; isValid: boolean; lastError?: string | null
+}
+
+export interface OrgRef { id: string; name: string; label: string; color?: string | null }
+export interface OrgError { org: OrgRef; message: string }
+export interface Aggregated<T> { items: T[]; errors: OrgError[] }
+
+export interface Project {
+  org: OrgRef; id: string; name: string; description?: string; state?: string; visibility?: string
+  lastUpdateTime?: string; url: string
+}
+
+export interface JobRequest {
+  requestId: number; planType?: string; definitionName?: string; ownerName?: string; url?: string
+  agentName?: string; queueTime?: string; assignTime?: string; finishTime?: string; result?: string
+  state: 'running' | 'queued' | 'completed'
+}
+export interface Agent {
+  id: number; name: string; status: string; enabled: boolean; version?: string; osDescription?: string
+  currentJob?: JobRequest | null; lastJobFinished?: string; lastJobResult?: string
+}
+export interface AgentPool { org: OrgRef; id: number; name: string; isHosted: boolean; agents: Agent[]; jobs: JobRequest[] }
+
+export interface Run {
+  org: OrgRef; projectId?: string; projectName: string; id: number; buildNumber: string; definitionId: number; definitionName: string
+  status: string; result?: string | null; queueTime?: string; startTime?: string; finishTime?: string
+  sourceBranch?: string; requestedFor?: string; reason?: string; url: string
+}
+
+export interface PipelineStat {
+  org: OrgRef; projectId?: string; projectName: string; definitionId: number; definitionName: string; runs: number
+  failed: number; failureRate: number; avgDurationMinutes: number; avgQueueMinutes: number; lastResult?: string
+  lastRun?: string; lastUrl?: string; lastRequestedFor?: string
+}
+export interface ProjectStat {
+  org: OrgRef; projectId?: string; projectName: string; total: number; succeeded: number; failed: number; successRate: number
+}
+export interface DayStat {
+  date: string; succeeded: number; failed: number; other: number; avgDurationMinutes: number; avgQueueMinutes: number
+}
+export interface Analytics {
+  days: number; total: number; succeeded: number; failed: number; partiallySucceeded: number; canceled: number
+  successRate: number; avgDurationMinutes: number; avgQueueMinutes: number
+  byOrg: { org: OrgRef; total: number; succeeded: number; failed: number; successRate: number }[]
+  byDay: DayStat[]
+  /** [díaSemana lunes=0][hora 0-23] */
+  hourHeatmap: number[][]; hourHeatmapFailed: number[][]
+  topFailing: PipelineStat[]; currentlyBroken: PipelineStat[]; mostActive: PipelineStat[]; slowest: PipelineStat[]
+  byProject: ProjectStat[]; recentFailures: Run[]; errors: OrgError[]
+}
+
+export interface ProjectAdmin { displayName: string; email?: string; principalName?: string; kind: 'user' | 'group'; viaGroup?: string }
+
+/** Zona horaria del navegador, para que el backend agrupe por días/horas locales. */
+export const browserTz = () => {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone } catch { return 'UTC' }
+}
+
+export interface DevOpsUser {
+  org: OrgRef; id: string; displayName: string; email?: string; principalName?: string; origin?: string
+  accessLevel?: string; licenseStatus?: string; lastAccessedDate?: string; dateCreated?: string; descriptor?: string
+}
+export interface Group {
+  descriptor: string; displayName: string; principalName?: string; description?: string; direct: boolean; viaGroup?: string
+}
+export interface ProjectAccess {
+  projectId?: string; projectName: string; entitlementGroup?: string; assignmentSource?: string; groups: Group[]
+}
+export interface UserDetail { user: DevOpsUser; projects: ProjectAccess[]; orgGroups: Group[]; warnings: string[] }
+
+export interface OrgOverview {
+  org: OrgRef; ok: boolean; error?: string; projects: number; agentsOnline: number; agentsOffline: number
+  agentsBusy: number; runningJobs: number; queuedJobs: number; patExpiresAt?: string
+}

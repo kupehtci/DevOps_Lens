@@ -1,0 +1,60 @@
+using System.Security.Claims;
+using AdoLens.Api.Services;
+
+namespace AdoLens.Api.Endpoints;
+
+/// <summary>Endpoints de lectura sobre Azure DevOps. orgId opcional: si se omite, se agregan todas.</summary>
+public static class DevOpsEndpoints
+{
+    public static void MapDevOps(this IEndpointRouteBuilder app)
+    {
+        var g = app.MapGroup("/api").RequireAuthorization();
+
+        g.MapGet("/overview", (ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetOverviewAsync(p.UserId(), ct));
+
+        g.MapGet("/projects", (Guid? orgId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetProjectsAsync(p.UserId(), orgId, ct));
+
+        g.MapGet("/agents", (Guid? orgId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetAgentsAsync(p.UserId(), orgId, ct));
+
+        g.MapGet("/runs", (Guid? orgId, int? perProject, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetRunsAsync(p.UserId(), orgId, perProject ?? 20, ct));
+
+        g.MapGet("/analytics", (Guid? orgId, int? days, string? tz, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetAnalyticsAsync(p.UserId(), orgId, days ?? 7, tz, ct));
+
+        g.MapGet("/projects/{orgId:guid}/{projectId}/admins", async (Guid orgId, string projectId, ClaimsPrincipal p,
+            DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var admins = await s.GetProjectAdminsAsync(p.UserId(), orgId, projectId, ct);
+                return admins is null ? Results.NotFound() : Results.Ok(admins);
+            }
+            catch (DevOpsException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: 502);
+            }
+        });
+
+        g.MapGet("/users", (Guid? orgId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetUsersAsync(p.UserId(), orgId, ct));
+
+        g.MapGet("/users/{orgId:guid}/{userId}", async (Guid orgId, string userId, ClaimsPrincipal p, DevOpsService s,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var d = await s.GetUserDetailAsync(p.UserId(), orgId, userId, ct);
+                return d is null ? Results.NotFound() : Results.Ok(d);
+            }
+            catch (DevOpsException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: 502);
+            }
+        });
+    }
+}

@@ -1,0 +1,462 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using AdoLens.Api.Data;
+using AdoLens.Api.Models;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+
+namespace AdoLens.Api.Services;
+
+/// <summary>
+/// Agrega datos de todas las organizaciones del usuario. Cada organización se consulta
+/// en paralelo y sus errores se devuelven aparte para no bloquear al resto.
+/// </summary>
+public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsClient client, IMemoryCache cache,
+    ILogger<DevOpsService> log)
+{
+    private record OrgCtx(DevOpsOrganization Entity, OrgRef Ref, string Pat);
+
+    private const int MaxParallelPerOrg = 6;
+
+    // ---------------------------------------------------------------- infra
+
+    private async Task<List<OrgCtx>> LoadOrgsAsync(Guid userId, Guid? orgId, CancellationToken ct)
+    {
+        var q = db.Organizations.AsNoTracking().Where(o => o.UserId == userId);
+        if (orgId is not null) q = q.Where(o => o.Id == orgId);
+        var list = await q.OrderBy(o => o.Name).ToListAsync(ct);
+        return list.Select(o => new OrgCtx(o, ToRef(o), protector.Unprotect(o.EncryptedPat, userId))).ToList();
+    }
+
+    public static OrgRef ToRef(DevOpsOrganization o) => new(o.Id, o.Name, o.DisplayName ?? o.Name, o.Color);
+
+    private async Task<Aggregated<T>> ForEachOrgAsync<T>(List<OrgCtx> orgs,
+        Func<OrgCtx, Task<IEnumerable<T>>> fn)
+    {
+        var items = new ConcurrentBag<(int Order, List<T> Data)>();
+        var errors = new ConcurrentBag<OrgError>();
+        await Task.WhenAll(orgs.Select(async (o, i) =>
+        {
+            try { items.Add((i, (await fn(o)).ToList())); }
+            catch (Exception ex) when (ex is DevOpsException or HttpRequestException or TaskCanceledException)
+            {
+                log.LogWarning("Error consultando {Org}: {Msg}", o.Ref.Name, ex.Message);
+                errors.Add(new OrgError(o.Ref, ex.Message));
+            }
+        }));
+        return new Aggregated<T>(items.OrderBy(x => x.Order).SelectMany(x => x.Data).ToList(),
+            errors.OrderBy(e => e.Org.Name).ToList());
+    }
+
+    private Task<T> Cached<T>(string key, TimeSpan ttl, Func<Task<T>> factory)
+        => cache.GetOrCreateAsync(key, async e =>
+        {
+            e.AbsoluteExpirationRelativeToNow = ttl;
+            return await factory();
+        })!;
+
+    private static async Task<List<TOut>> ParallelSelect<TIn, TOut>(IEnumerable<TIn> src, int dop,
+        Func<TIn, Task<IEnumerable<TOut>>> fn, CancellationToken ct)
+    {
+        var bag = new ConcurrentBag<TOut>();
+        await Parallel.ForEachAsync(src, new ParallelOptions { MaxDegreeOfParallelism = dop, CancellationToken = ct },
+            async (x, _) => { foreach (var r in await fn(x)) bag.Add(r); });
+        return bag.ToList();
+    }
+
+    // La versión por organización forma parte de la clave de caché: al editar una org se invalida todo lo suyo.
+    private static readonly ConcurrentDictionary<Guid, int> Versions = new();
+    private static string K(Guid orgId) => $"{orgId}:{Versions.GetValueOrDefault(orgId)}";
+    public static void Invalidate(Guid orgId) => Versions.AddOrUpdate(orgId, 1, (_, v) => v + 1);
+
+    // ---------------------------------------------------------------- validación
+
+    public async Task<(bool Ok, string? Error, string? UserName)> ValidateAsync(string org, string pat, CancellationToken ct)
+    {
+        try
+        {
+            var data = await client.ConnectionDataAsync(org, pat, ct);
+            // Comprobamos también que podemos listar proyectos (permiso mínimo útil).
+            await client.GetAsync($"{AzureDevOpsClient.Core(org)}/_apis/projects?$top=1&api-version={AzureDevOpsClient.ApiVersion}", pat, ct);
+            return (true, null, data.Str("authenticatedUser", "providerDisplayName"));
+        }
+        catch (DevOpsException ex) { return (false, ex.Message, null); }
+        catch (HttpRequestException ex) { return (false, "No se pudo conectar con Azure DevOps: " + ex.Message, null); }
+    }
+
+    // ---------------------------------------------------------------- proyectos
+
+    private Task<List<ProjectDto>> ProjectsOfAsync(OrgCtx o, CancellationToken ct)
+        => Cached($"projects:{K(o.Ref.Id)}", TimeSpan.FromMinutes(5), async () =>
+            (await client.ProjectsAsync(o.Ref.Name, o.Pat, ct)).Select(p => new ProjectDto(
+                o.Ref, p.Str("id") ?? "", p.Str("name") ?? "", p.Str("description"), p.Str("state"),
+                p.Str("visibility"), p.Date("lastUpdateTime"),
+                $"https://dev.azure.com/{Uri.EscapeDataString(o.Ref.Name)}/{Uri.EscapeDataString(p.Str("name") ?? "")}"))
+                .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList());
+
+    public async Task<Aggregated<ProjectDto>> GetProjectsAsync(Guid userId, Guid? orgId, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        return await ForEachOrgAsync<ProjectDto>(orgs, async o => await ProjectsOfAsync(o, ct));
+    }
+
+    // ---------------------------------------------------------------- agentes
+
+    private Task<List<AgentPoolDto>> PoolsOfAsync(OrgCtx o, CancellationToken ct)
+        => Cached($"pools:{K(o.Ref.Id)}", TimeSpan.FromSeconds(15), async () =>
+        {
+            var pools = await client.PoolsAsync(o.Ref.Name, o.Pat, ct);
+            var result = await ParallelSelect<JsonElement, AgentPoolDto>(pools, MaxParallelPerOrg, async p =>
+            {
+                var id = p.Int("id");
+                var hosted = p.Bool("isHosted");
+                var agentsTask = client.AgentsAsync(o.Ref.Name, id, o.Pat, ct);
+                var jobsTask = client.ActiveJobRequestsAsync(o.Ref.Name, id, o.Pat, ct);
+                List<JsonElement> agents, jobs;
+                try { agents = await agentsTask; } catch (DevOpsException) { agents = new(); }
+                try { jobs = await jobsTask; } catch (DevOpsException) { jobs = new(); }
+
+                var jobDtos = jobs.Select(MapJob).Where(j => j.FinishTime is null && j.Result is null)
+                    .OrderByDescending(j => j.State == "running").ThenBy(j => j.QueueTime).ToList();
+
+                var agentDtos = agents.Select(a =>
+                {
+                    var assigned = a.Prop("assignedRequest");
+                    return new AgentDto(a.Int("id"), a.Str("name") ?? "", a.Str("status") ?? "unknown",
+                        a.Bool("enabled"), a.Str("version"), a.Str("osDescription"),
+                        assigned is null ? null : MapJob(assigned.Value) with { AgentName = a.Str("name") },
+                        a.Date("lastCompletedRequest", "finishTime"), a.Str("lastCompletedRequest", "result"));
+                }).OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
+
+                return (IEnumerable<AgentPoolDto>)new[] { new AgentPoolDto(o.Ref, id, p.Str("name") ?? "", hosted, agentDtos, jobDtos) };
+            }, ct);
+            return result.OrderBy(p => p.IsHosted).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        });
+
+    private static JobRequestDto MapJob(JsonElement j)
+    {
+        var assign = j.Date("assignTime");
+        var finish = j.Date("finishTime");
+        var state = finish is not null ? "completed" : assign is not null ? "running" : "queued";
+        return new JobRequestDto(j.Long("requestId"), j.Str("planType"),
+            j.Str("definition", "name"), j.Str("owner", "name"),
+            j.Str("owner", "_links", "web", "href") ?? j.Str("definition", "_links", "web", "href"),
+            j.Str("reservedAgent", "name"), j.Date("queueTime"), assign, finish, j.Str("result"), state);
+    }
+
+    public async Task<Aggregated<AgentPoolDto>> GetAgentsAsync(Guid userId, Guid? orgId, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        return await ForEachOrgAsync<AgentPoolDto>(orgs, async o => await PoolsOfAsync(o, ct));
+    }
+
+    // ---------------------------------------------------------------- ejecuciones
+
+    private static RunDto MapRun(OrgRef org, JsonElement b) => new(
+        org, b.Str("project", "id"), b.Str("project", "name") ?? "", b.Int("id"), b.Str("buildNumber") ?? "",
+        b.Int("definition", "id"), b.Str("definition", "name") ?? "",
+        b.Str("status") ?? "", b.Str("result"), b.Date("queueTime"), b.Date("startTime"), b.Date("finishTime"),
+        b.Str("sourceBranch"), b.Str("requestedFor", "displayName"), b.Str("reason"),
+        b.Str("_links", "web", "href") ?? "");
+
+    public async Task<Aggregated<RunDto>> GetRunsAsync(Guid userId, Guid? orgId, int perProject, CancellationToken ct)
+    {
+        perProject = Math.Clamp(perProject, 5, 100);
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        var agg = await ForEachOrgAsync(orgs, o => Cached($"runs:{K(o.Ref.Id)}:{perProject}", TimeSpan.FromSeconds(20),
+            async () =>
+            {
+                var projects = await ProjectsOfAsync(o, ct);
+                var runs = await ParallelSelect(projects, MaxParallelPerOrg, async p =>
+                    (await client.BuildsAsync(o.Ref.Name, p.Name, o.Pat, ct, top: perProject))
+                    .Select(b => MapRun(o.Ref, b)), ct);
+                return (IEnumerable<RunDto>)runs;
+            }));
+        return agg with { Items = agg.Items.OrderByDescending(r => r.QueueTime).Take(1000).ToList() };
+    }
+
+    // ---------------------------------------------------------------- analíticas
+
+    /// <summary>Resuelve una zona horaria IANA (la del navegador); si no es válida, UTC.</summary>
+    private static TimeZoneInfo ResolveTz(string? tz)
+    {
+        if (string.IsNullOrWhiteSpace(tz)) return TimeZoneInfo.Utc;
+        try { return TimeZoneInfo.FindSystemTimeZoneById(tz); }
+        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException) { return TimeZoneInfo.Utc; }
+    }
+
+    public async Task<AnalyticsDto> GetAnalyticsAsync(Guid userId, Guid? orgId, int days, string? tz, CancellationToken ct)
+    {
+        days = Math.Clamp(days, 1, 180);
+        var zone = ResolveTz(tz);
+        DateTime Local(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(utc, zone);
+
+        var todayLocal = Local(DateTime.UtcNow).Date;
+        var sinceLocal = todayLocal.AddDays(-(days - 1));
+        // Se pide un día de margen en UTC y luego se filtra por fecha local.
+        var fetchSince = DateTime.UtcNow.Date.AddDays(-days);
+
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        var agg = await ForEachOrgAsync(orgs, o => Cached($"analytics:{K(o.Ref.Id)}:{days}", TimeSpan.FromMinutes(2),
+            async () =>
+            {
+                var projects = await ProjectsOfAsync(o, ct);
+                var runs = await ParallelSelect(projects, MaxParallelPerOrg, async p =>
+                    (await client.BuildsAsync(o.Ref.Name, p.Name, o.Pat, ct, top: 2000, minTime: fetchSince,
+                        statusFilter: "completed")).Select(b => MapRun(o.Ref, b)), ct);
+                return (IEnumerable<RunDto>)runs;
+            }));
+
+        static DateTime? When(RunDto r) => r.FinishTime ?? r.StartTime ?? r.QueueTime;
+        var runs = agg.Items.Where(r => When(r) is { } w && Local(w).Date >= sinceLocal).ToList();
+
+        static bool IsFail(RunDto r) => r.Result == "failed";
+        static bool IsOk(RunDto r) => r.Result == "succeeded";
+        static double Dur(RunDto r) => r.StartTime is { } s && r.FinishTime is { } f ? (f - s).TotalMinutes : 0;
+        static double Queue(RunDto r) => r.QueueTime is { } q && r.StartTime is { } s && s > q ? (s - q).TotalMinutes : 0;
+        static double Rate(int ok, int total) => total == 0 ? 0 : Math.Round(100.0 * ok / total, 1);
+        static double Avg(IEnumerable<double> xs) { var l = xs.Where(x => x > 0).ToList(); return l.Count == 0 ? 0 : Math.Round(l.Average(), 1); }
+
+        var byOrg = runs.GroupBy(r => r.Org.Id).Select(g =>
+        {
+            var t = g.Count(); var ok = g.Count(IsOk);
+            return new OrgStatDto(g.First().Org, t, ok, g.Count(IsFail), Rate(ok, t));
+        }).OrderBy(x => x.Org.Label).ToList();
+
+        var runsByDay = runs.ToLookup(r => Local(When(r)!.Value).Date);
+        var byDay = Enumerable.Range(0, days).Select(i => sinceLocal.AddDays(i)).Select(d =>
+        {
+            var dayRuns = runsByDay[d].ToList();
+            return new DayStatDto(d.ToString("yyyy-MM-dd"), dayRuns.Count(IsOk), dayRuns.Count(IsFail),
+                dayRuns.Count(r => !IsOk(r) && !IsFail(r)), Avg(dayRuns.Select(Dur)), Avg(dayRuns.Select(Queue)));
+        }).ToList();
+
+        // Mapa de calor día de la semana (lunes = 0) x hora local de inicio.
+        var heat = new int[7][];
+        var heatFail = new int[7][];
+        for (var i = 0; i < 7; i++) { heat[i] = new int[24]; heatFail[i] = new int[24]; }
+        foreach (var r in runs)
+        {
+            var t = Local((r.StartTime ?? r.QueueTime ?? r.FinishTime)!.Value);
+            var dow = ((int)t.DayOfWeek + 6) % 7;
+            heat[dow][t.Hour]++;
+            if (IsFail(r)) heatFail[dow][t.Hour]++;
+        }
+
+        var byPipeline = runs.GroupBy(r => (r.Org.Id, r.ProjectName, r.DefinitionId)).Select(g =>
+        {
+            var last = g.OrderByDescending(r => r.FinishTime).First();
+            var t = g.Count(); var f = g.Count(IsFail);
+            return new PipelineStatDto(last.Org, last.ProjectId, last.ProjectName, last.DefinitionId, last.DefinitionName, t, f,
+                t == 0 ? 0 : Math.Round(100.0 * f / t, 1), Avg(g.Select(Dur)), Avg(g.Select(Queue)),
+                last.Result, last.FinishTime, last.Url, last.RequestedFor);
+        }).ToList();
+
+        var byProject = runs.GroupBy(r => (r.Org.Id, r.ProjectName)).Select(g =>
+        {
+            var t = g.Count(); var ok = g.Count(IsOk);
+            return new ProjectStatDto(g.First().Org, g.First().ProjectId, g.Key.ProjectName, t, ok, g.Count(IsFail), Rate(ok, t));
+        }).OrderByDescending(p => p.Total).ToList();
+
+        var total = runs.Count;
+        var okCount = runs.Count(IsOk);
+
+        return new AnalyticsDto(days, total, okCount, runs.Count(IsFail),
+            runs.Count(r => r.Result == "partiallySucceeded"), runs.Count(r => r.Result == "canceled"),
+            Rate(okCount, total), Avg(runs.Select(Dur)), Avg(runs.Select(Queue)),
+            byOrg, byDay, heat, heatFail,
+            byPipeline.Where(p => p.Failed > 0).OrderByDescending(p => p.Failed).ThenByDescending(p => p.FailureRate).Take(15).ToList(),
+            byPipeline.Where(p => p.LastResult == "failed").OrderByDescending(p => p.LastRun).ToList(),
+            byPipeline.OrderByDescending(p => p.Runs).Take(10).ToList(),
+            byPipeline.Where(p => p.Runs >= 2).OrderByDescending(p => p.AvgDurationMinutes).Take(10).ToList(),
+            byProject.Take(15).ToList(),
+            runs.Where(IsFail).OrderByDescending(r => r.FinishTime).Take(50).ToList(),
+            agg.Errors);
+    }
+
+    // ---------------------------------------------------------------- administradores de proyecto
+
+    public async Task<List<ProjectAdminDto>?> GetProjectAdminsAsync(Guid userId, Guid orgId, string projectId, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        return await Cached($"admins:{K(o.Ref.Id)}:{projectId}", TimeSpan.FromMinutes(30), async () =>
+        {
+            var scope = await client.ScopeDescriptorAsync(o.Ref.Name, projectId, o.Pat, ct);
+            if (scope is null) return new List<ProjectAdminDto>();
+            var groups = await client.GroupsInScopeAsync(o.Ref.Name, scope, o.Pat, ct);
+            var root = groups.Where(g =>
+                (g.Str("principalName") ?? "").EndsWith(@"\Project Administrators", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(g.Str("displayName"), "Project Administrators", StringComparison.OrdinalIgnoreCase))
+                .Select(g => g.Str("descriptor")).FirstOrDefault();
+            if (root is null) return new List<ProjectAdminDto>();
+
+            var result = new Dictionary<string, ProjectAdminDto>();
+            var visited = new HashSet<string> { root };
+            var queue = new Queue<(string Group, string? Via, int Depth)>();
+            queue.Enqueue((root, (string?)null, 0));
+            while (queue.Count > 0 && result.Count < 200)
+            {
+                var (group, via, depth) = queue.Dequeue();
+                var members = (await client.MembershipsDownAsync(o.Ref.Name, group, o.Pat, ct)).Where(visited.Add).ToList();
+                if (members.Count == 0) continue;
+                var subjects = await client.SubjectLookupAsync(o.Ref.Name, members, o.Pat, ct);
+                foreach (var (desc, s) in subjects)
+                {
+                    var kind = s.Str("subjectKind") ?? "";
+                    var name = s.Str("displayName") ?? s.Str("principalName") ?? desc;
+                    if (kind == "group")
+                    {
+                        // Los grupos de Entra ID no se pueden expandir desde Azure DevOps: se muestran como grupo.
+                        if (depth < 2 && desc.StartsWith("vssgp.", StringComparison.OrdinalIgnoreCase))
+                            queue.Enqueue((desc, name, depth + 1));
+                        else
+                            result.TryAdd(desc, new ProjectAdminDto(name, null, s.Str("principalName"), "group", via));
+                    }
+                    else if (!desc.StartsWith("svc.", StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.TryAdd(desc, new ProjectAdminDto(name, s.Str("mailAddress"), s.Str("principalName"), "user", via));
+                    }
+                }
+            }
+            return result.Values.OrderBy(a => a.Kind == "group").ThenBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+        });
+    }
+
+    // ---------------------------------------------------------------- usuarios
+
+    private static DevOpsUserDto MapUser(OrgRef org, JsonElement e) => new(
+        org, e.Str("id") ?? "", e.Str("user", "displayName") ?? "", e.Str("user", "mailAddress"),
+        e.Str("user", "principalName"), e.Str("user", "origin"),
+        e.Str("accessLevel", "licenseDisplayName") ?? e.Str("accessLevel", "accountLicenseType"),
+        e.Str("accessLevel", "status"), e.Date("lastAccessedDate"), e.Date("dateCreated"),
+        e.Str("user", "descriptor"));
+
+    public async Task<Aggregated<DevOpsUserDto>> GetUsersAsync(Guid userId, Guid? orgId, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        return await ForEachOrgAsync<DevOpsUserDto>(orgs, async o => await Cached($"users:{K(o.Ref.Id)}", TimeSpan.FromMinutes(5),
+            async () => (await client.UserEntitlementsAsync(o.Ref.Name, o.Pat, ct))
+                .Select(e => MapUser(o.Ref, e))
+                .OrderBy(u => u.DisplayName, StringComparer.OrdinalIgnoreCase).ToList()));
+    }
+
+    private record GroupInfo(string Descriptor, string DisplayName, string? PrincipalName, string? Description,
+        string? Domain, string? ProjectName);
+
+    public async Task<UserDetailDto?> GetUserDetailAsync(Guid userId, Guid orgId, string devOpsUserId, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        var warnings = new List<string>();
+
+        var ent = await client.UserEntitlementAsync(o.Ref.Name, devOpsUserId, o.Pat, ct);
+        var user = MapUser(o.Ref, ent);
+
+        // 1) Entitlements de proyecto (nivel de acceso por proyecto según licenciamiento).
+        var projects = new Dictionary<string, ProjectAccessDto>(StringComparer.OrdinalIgnoreCase);
+        if (ent.Prop("projectEntitlements") is { ValueKind: JsonValueKind.Array } pe)
+        {
+            foreach (var p in pe.EnumerateArray())
+            {
+                var name = p.Str("projectRef", "name") ?? "(desconocido)";
+                projects[name] = new ProjectAccessDto(p.Str("projectRef", "id"), name,
+                    p.Str("group", "displayName") ?? p.Str("group", "groupType"),
+                    p.Str("assignmentSource"), new List<GroupDto>());
+            }
+        }
+
+        // 2) Pertenencia a grupos de seguridad (directa y heredada) vía Graph.
+        var orgGroups = new List<GroupDto>();
+        if (!string.IsNullOrEmpty(user.Descriptor))
+        {
+            try
+            {
+                var visited = new HashSet<string>();
+                var queue = new Queue<(string Desc, bool Direct, string? Via, int Depth)>();
+                foreach (var d in await client.MembershipsUpAsync(o.Ref.Name, user.Descriptor, o.Pat, ct))
+                    queue.Enqueue((d, true, null, 0));
+
+                while (queue.Count > 0 && visited.Count < 250)
+                {
+                    var (desc, direct, via, depth) = queue.Dequeue();
+                    if (!visited.Add(desc)) continue;
+                    var g = await GroupInfoAsync(o, desc, ct);
+                    if (g is null) continue;
+                    var dto = new GroupDto(g.Descriptor, g.DisplayName, g.PrincipalName, g.Description, direct, via);
+
+                    if (g.ProjectName is not null)
+                    {
+                        if (!projects.TryGetValue(g.ProjectName, out var pa))
+                            projects[g.ProjectName] = pa = new ProjectAccessDto(null, g.ProjectName, null, null, new List<GroupDto>());
+                        pa.Groups.Add(dto);
+                    }
+                    else orgGroups.Add(dto);
+
+                    if (depth < 4)
+                        foreach (var parent in await ParentsAsync(o, desc, ct))
+                            queue.Enqueue((parent, false, g.DisplayName, depth + 1));
+                }
+            }
+            catch (DevOpsException ex)
+            {
+                warnings.Add("No se pudieron leer los grupos de seguridad (¿el PAT tiene scope Graph/Identity Read?): " + ex.Message);
+            }
+        }
+        else warnings.Add("El usuario no tiene descriptor Graph; sólo se muestran los entitlements de proyecto.");
+
+        return new UserDetailDto(user,
+            projects.Values.OrderBy(p => p.ProjectName, StringComparer.OrdinalIgnoreCase).ToList(),
+            orgGroups.OrderBy(g => g.DisplayName).ToList(), warnings);
+    }
+
+    private Task<List<string>> ParentsAsync(OrgCtx o, string desc, CancellationToken ct)
+        => Cached($"parents:{K(o.Ref.Id)}:{desc}", TimeSpan.FromMinutes(10),
+            () => client.MembershipsUpAsync(o.Ref.Name, desc, o.Pat, ct));
+
+    private Task<GroupInfo?> GroupInfoAsync(OrgCtx o, string desc, CancellationToken ct)
+        => Cached<GroupInfo?>($"group:{K(o.Ref.Id)}:{desc}", TimeSpan.FromMinutes(10), async () =>
+        {
+            try
+            {
+                var g = await client.GroupAsync(o.Ref.Name, desc, o.Pat, ct);
+                var principal = g.Str("principalName");
+                var domain = g.Str("domain");
+                string? project = null;
+                if (domain?.Contains("TeamProject", StringComparison.OrdinalIgnoreCase) == true &&
+                    principal is not null && principal.StartsWith('[') && principal.IndexOf(']') > 1)
+                    project = principal[1..principal.IndexOf(']')];
+                return new GroupInfo(desc, g.Str("displayName") ?? principal ?? desc, principal,
+                    g.Str("description"), domain, project);
+            }
+            catch (DevOpsException) { return null; }
+        });
+
+    // ---------------------------------------------------------------- overview
+
+    public async Task<OverviewDto> GetOverviewAsync(Guid userId, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, null, ct);
+        var rows = await Task.WhenAll(orgs.Select(async o =>
+        {
+            try
+            {
+                var projectsTask = ProjectsOfAsync(o, ct);
+                var poolsTask = PoolsOfAsync(o, ct);
+                var projects = await projectsTask;
+                var pools = await poolsTask;
+                var agents = pools.Where(p => !p.IsHosted).SelectMany(p => p.Agents).ToList();
+                var jobs = pools.SelectMany(p => p.Jobs).ToList();
+                return new OrgOverviewDto(o.Ref, true, null, projects.Count,
+                    agents.Count(a => a.Status == "online"), agents.Count(a => a.Status != "online"),
+                    agents.Count(a => a.CurrentJob is not null),
+                    jobs.Count(j => j.State == "running"), jobs.Count(j => j.State == "queued"), o.Entity.PatExpiresAt);
+            }
+            catch (Exception ex) when (ex is DevOpsException or HttpRequestException or TaskCanceledException)
+            {
+                return new OrgOverviewDto(o.Ref, false, ex.Message, 0, 0, 0, 0, 0, 0, o.Entity.PatExpiresAt);
+            }
+        }));
+        return new OverviewDto(rows.ToList());
+    }
+}

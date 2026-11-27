@@ -1,0 +1,77 @@
+import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import { Avatar, Button, Dropdown, DropdownItem, DropdownMenu, DropdownTrigger, Tooltip } from '@heroui/react'
+import { Activity, BarChart3, Building2, FolderKanban, LayoutDashboard, LogOut, Moon, PlayCircle, Server, Sun, Users } from 'lucide-react'
+import { useAuth, useTheme } from '../lib/context'
+import { OrgSelect } from './Shared'
+
+const nav = [
+  { to: '/', label: 'Resumen', icon: LayoutDashboard },
+  { to: '/agents', label: 'Agentes', icon: Server },
+  { to: '/runs', label: 'Ejecuciones', icon: PlayCircle },
+  { to: '/analytics', label: 'Analíticas', icon: BarChart3 },
+  { to: '/projects', label: 'Proyectos', icon: FolderKanban },
+  { to: '/users', label: 'Usuarios', icon: Users },
+  { to: '/organizations', label: 'Organizaciones', icon: Building2 },
+]
+
+export default function Layout() {
+  const { user, logout } = useAuth()
+  const { dark, toggle } = useTheme()
+  const { pathname } = useLocation()
+  const showOrgFilter = pathname !== '/organizations'
+
+  return (
+    <div className="flex h-dvh">
+      <aside className="flex w-16 shrink-0 flex-col border-r border-divider bg-content1 md:w-60">
+        <div className="flex h-16 items-center gap-2 px-4">
+          <Activity className="text-primary" />
+          <span className="hidden text-lg font-semibold md:inline">DevOps Lens</span>
+        </div>
+        <nav className="flex flex-1 flex-col gap-1 px-2">
+          {nav.map(({ to, label, icon: Icon }) => (
+            <Tooltip key={to} content={label} placement="right" className="md:hidden">
+              <NavLink to={to} end={to === '/'}
+                className={({ isActive }) =>
+                  `flex items-center gap-3 rounded-medium px-3 py-2 text-small transition-colors ${
+                    isActive ? 'bg-primary/10 font-medium text-primary' : 'text-default-600 hover:bg-default-100'
+                  }`}>
+                <Icon size={18} />
+                <span className="hidden md:inline">{label}</span>
+              </NavLink>
+            </Tooltip>
+          ))}
+        </nav>
+        <div className="border-t border-divider p-2">
+          <Dropdown placement="top-start">
+            <DropdownTrigger>
+              <button className="flex w-full items-center gap-2 rounded-medium p-2 text-left hover:bg-default-100">
+                <Avatar size="sm" name={user?.displayName} />
+                <div className="hidden min-w-0 md:block">
+                  <div className="truncate text-small font-medium">{user?.displayName}</div>
+                  <div className="truncate text-tiny text-default-500">{user?.email}</div>
+                </div>
+              </button>
+            </DropdownTrigger>
+            <DropdownMenu aria-label="Cuenta">
+              <DropdownItem key="logout" color="danger" startContent={<LogOut size={16} />} onPress={logout}>
+                Cerrar sesión
+              </DropdownItem>
+            </DropdownMenu>
+          </Dropdown>
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-16 shrink-0 items-center justify-end gap-3 border-b border-divider px-6">
+          {showOrgFilter && <OrgSelect />}
+          <Button isIconOnly size="sm" variant="light" aria-label="Cambiar tema" onPress={toggle}>
+            {dark ? <Sun size={18} /> : <Moon size={18} />}
+          </Button>
+        </header>
+        <main className="flex-1 overflow-auto p-6">
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  )
+}
