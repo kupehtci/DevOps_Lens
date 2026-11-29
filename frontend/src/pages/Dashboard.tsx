@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
+import { useOpenRun } from '../components/RunDetails'
 import { Link } from 'react-router-dom'
 import { Alert, Button, Card, CardBody, CardHeader } from '@heroui/react'
 import { AlertTriangle, ExternalLink, Plus } from 'lucide-react'
@@ -9,6 +10,7 @@ import { Empty, Loading, PageHeader, RefreshButton, ResultChip, Stat } from '../
 import { timeAgo } from '../lib/format'
 
 export default function DashboardPage() {
+  const openRun = useOpenRun()
   const { data: orgs } = useOrganizations()
   const overview = useQuery({
     queryKey: ['overview'], queryFn: () => api.get<{ orgs: OrgOverview[] }>('/api/overview'),
@@ -98,14 +100,15 @@ export default function DashboardPage() {
           <CardHeader className="font-semibold">Últimos fallos (24 h)</CardHeader>
           <CardBody className="gap-2 pt-0">
             {analytics.data.recentFailures.slice(0, 8).map((r) => (
-              <a key={`${r.org.id}-${r.id}`} href={r.url} target="_blank" rel="noreferrer"
-                className="flex items-center justify-between gap-3 rounded-medium p-2 hover:bg-default-100">
+              <button type="button" key={`${r.org.id}-${r.id}`}
+                onClick={() => r.projectId ? openRun({ org: r.org, projectId: r.projectId, buildId: r.id }) : window.open(r.url, '_blank', 'noreferrer')}
+                className="flex items-center justify-between gap-3 rounded-medium p-2 text-left hover:bg-default-100">
                 <div className="min-w-0">
                   <div className="truncate font-medium">{r.definitionName} <span className="text-default-400">#{r.buildNumber}</span></div>
                   <div className="truncate text-tiny text-default-500">{r.org.label} / {r.projectName} · {timeAgo(r.finishTime)}</div>
                 </div>
                 <ResultChip result={r.result} />
-              </a>
+              </button>
             ))}
             <Button as={Link} to="/analytics" variant="light" size="sm" className="self-start">Ver analíticas</Button>
           </CardBody>

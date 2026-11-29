@@ -7,6 +7,7 @@ import { GitBranch, Search } from 'lucide-react'
 import { api, withOrg, type Aggregated, type Run } from '../lib/api'
 import { useOrgFilter } from '../lib/context'
 import { branch, dateTime, duration, timeAgo } from '../lib/format'
+import { RunLink } from '../components/RunDetails'
 import { ErrorsBanner, Loading, OrgChip, PageHeader, RefreshButton, ResultChip } from '../components/Shared'
 
 const FILTERS = [
@@ -42,7 +43,7 @@ export default function RunsPage() {
 
   return (
     <>
-      <PageHeader title="Ejecuciones" subtitle="Últimas ejecuciones de pipelines de todos los proyectos"
+      <PageHeader title="Ejecuciones" subtitle="Últimas ejecuciones de todos los proyectos · pulsa en una para ver sus pasos y logs"
         actions={<RefreshButton loading={isFetching} onPress={() => refetch()} />} />
       <ErrorsBanner errors={data?.errors} />
 
@@ -69,7 +70,8 @@ export default function RunsPage() {
               <TableRow key={`${r.org.id}-${r.id}`}>
                 <TableCell><ResultChip status={r.status} result={r.status === 'completed' ? r.result : undefined} /></TableCell>
                 <TableCell>
-                  <a href={r.url} target="_blank" rel="noreferrer" className="font-medium hover:text-primary">{r.definitionName}</a>
+                  <RunLink label={r.definitionName} url={r.url}
+                    target={r.projectId ? { org: r.org, projectId: r.projectId, buildId: r.id } : null} />
                   <div className="text-tiny text-default-500">#{r.buildNumber} · {r.reason}</div>
                 </TableCell>
                 <TableCell><div className="flex flex-col items-start gap-1"><OrgChip org={r.org} /><span className="text-tiny text-default-500">{r.projectName}</span></div></TableCell>

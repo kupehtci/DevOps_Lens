@@ -5,6 +5,7 @@ import { HeroUIProvider, ToastProvider } from '@heroui/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AuthProvider, OrgFilterProvider } from './lib/context'
 import App from './App'
+import { RunDetailsProvider } from './components/RunDetails'
 import './index.css'
 
 const queryClient = new QueryClient({
@@ -26,7 +27,9 @@ function Providers() {
       <QueryClientProvider client={queryClient}>
         <AuthProvider>
           <OrgFilterProvider>
-            <App />
+            <RunDetailsProvider>
+              <App />
+            </RunDetailsProvider>
           </OrgFilterProvider>
         </AuthProvider>
       </QueryClientProvider>

@@ -68,7 +68,7 @@ export interface Project {
 export interface JobRequest {
   requestId: number; planType?: string; definitionName?: string; ownerName?: string; url?: string
   agentName?: string; queueTime?: string; assignTime?: string; finishTime?: string; result?: string
-  state: 'running' | 'queued' | 'completed'
+  state: 'running' | 'queued' | 'completed'; projectId?: string; buildId?: number
 }
 export interface Agent {
   id: number; name: string; status: string; enabled: boolean; version?: string; osDescription?: string
@@ -82,10 +82,23 @@ export interface Run {
   sourceBranch?: string; requestedFor?: string; reason?: string; url: string
 }
 
+export interface Issue { type: string; message: string }
+export interface TimelineNode {
+  id: string; type: 'Stage' | 'Job' | 'Task' | string; name: string; state: 'pending' | 'inProgress' | 'completed' | string
+  result?: string | null; startTime?: string; finishTime?: string; logId?: number | null; errorCount: number
+  warningCount: number; workerName?: string; issues: Issue[]; children: TimelineNode[]
+}
+export interface LogTail { logId: number; totalLines: number; startLine: number; lines: string[] }
+export interface StepFocus { path: string; step: TimelineNode; log?: LogTail | null; logNote?: string | null }
+export interface RunDetails {
+  run: Run; stages: TimelineNode[]; totalSteps: number; completedSteps: number
+  current: StepFocus[]; failures: StepFocus[]; buildIssues: Issue[]
+}
+
 export interface PipelineStat {
   org: OrgRef; projectId?: string; projectName: string; definitionId: number; definitionName: string; runs: number
   failed: number; failureRate: number; avgDurationMinutes: number; avgQueueMinutes: number; lastResult?: string
-  lastRun?: string; lastUrl?: string; lastRequestedFor?: string
+  lastRun?: string; lastUrl?: string; lastRequestedFor?: string; lastBuildId?: number
 }
 export interface ProjectStat {
   org: OrgRef; projectId?: string; projectName: string; total: number; succeeded: number; failed: number; successRate: number

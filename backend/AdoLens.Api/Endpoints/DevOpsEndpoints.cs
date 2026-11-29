@@ -22,6 +22,30 @@ public static class DevOpsEndpoints
         g.MapGet("/runs", (Guid? orgId, int? perProject, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetRunsAsync(p.UserId(), orgId, perProject ?? 20, ct));
 
+        g.MapGet("/runs/{orgId:guid}/{projectId}/{buildId:int}", async (Guid orgId, string projectId, int buildId,
+            ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var d = await s.GetRunDetailsAsync(p.UserId(), orgId, projectId, buildId, ct);
+                return d is null ? Results.NotFound() : Results.Ok(d);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
+        g.MapGet("/runs/{orgId:guid}/{projectId}/{buildId:int}/logs/{logId:int}", async (Guid orgId, string projectId,
+            int buildId, int logId, int? tail, ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var l = await s.GetRunLogAsync(p.UserId(), orgId, projectId, buildId, logId, tail ?? 200, ct);
+                return l is null ? Results.NotFound() : Results.Ok(l);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
         g.MapGet("/analytics", (Guid? orgId, int? days, string? tz, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetAnalyticsAsync(p.UserId(), orgId, days ?? 7, tz, ct));
 

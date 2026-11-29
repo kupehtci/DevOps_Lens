@@ -30,12 +30,23 @@ public record AgentDto(int Id, string Name, string Status, bool Enabled, string?
     JobRequestDto? CurrentJob, DateTime? LastJobFinished, string? LastJobResult);
 public record JobRequestDto(long RequestId, string? PlanType, string? DefinitionName, string? OwnerName,
     string? Url, string? AgentName, DateTime? QueueTime, DateTime? AssignTime, DateTime? FinishTime,
-    string? Result, string State);
+    string? Result, string State, string? ProjectId = null, int? BuildId = null);
 
 // ---------- Ejecuciones ----------
 public record RunDto(OrgRef Org, string? ProjectId, string ProjectName, int Id, string BuildNumber, int DefinitionId,
     string DefinitionName, string Status, string? Result, DateTime? QueueTime, DateTime? StartTime,
     DateTime? FinishTime, string? SourceBranch, string? RequestedFor, string? Reason, string Url);
+
+// ---------- Detalle de una ejecución (timeline + logs) ----------
+public record RunDetailsDto(RunDto Run, List<TimelineNodeDto> Stages, int TotalSteps, int CompletedSteps,
+    List<StepFocusDto> Current, List<StepFocusDto> Failures, List<IssueDto> BuildIssues);
+public record TimelineNodeDto(string Id, string Type, string Name, string State, string? Result,
+    DateTime? StartTime, DateTime? FinishTime, int? LogId, int ErrorCount, int WarningCount, string? WorkerName,
+    List<IssueDto> Issues, List<TimelineNodeDto> Children);
+public record IssueDto(string Type, string Message);
+/// <summary>Paso destacado (en curso o fallido) con la cola de su log. Path = "Stage › Job".</summary>
+public record StepFocusDto(string Path, TimelineNodeDto Step, LogTailDto? Log, string? LogNote);
+public record LogTailDto(int LogId, int TotalLines, int StartLine, List<string> Lines);
 
 // ---------- Analíticas ----------
 public record AnalyticsDto(
@@ -51,7 +62,7 @@ public record ProjectStatDto(OrgRef Org, string? ProjectId, string ProjectName, 
 public record DayStatDto(string Date, int Succeeded, int Failed, int Other, double AvgDurationMinutes, double AvgQueueMinutes);
 public record PipelineStatDto(OrgRef Org, string? ProjectId, string ProjectName, int DefinitionId, string DefinitionName,
     int Runs, int Failed, double FailureRate, double AvgDurationMinutes, double AvgQueueMinutes, string? LastResult,
-    DateTime? LastRun, string? LastUrl, string? LastRequestedFor);
+    DateTime? LastRun, string? LastUrl, string? LastRequestedFor, int? LastBuildId = null);
 
 // ---------- Administradores de proyecto ----------
 public record ProjectAdminDto(string DisplayName, string? Email, string? PrincipalName, string Kind, string? ViaGroup);

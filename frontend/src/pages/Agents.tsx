@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { RunLink } from '../components/RunDetails'
 import { useQuery } from '@tanstack/react-query'
 import {
   Card, CardBody, CardHeader, Chip, Input, Switch, Tab, Table, TableBody, TableCell, TableColumn, TableHeader,
@@ -60,8 +61,8 @@ export default function AgentsPage() {
                     <TableRow key={`${j.pool.org.id}-${j.pool.id}-${j.requestId}`}>
                       <TableCell><ResultChip status={j.state} /></TableCell>
                       <TableCell>
-                        {j.url ? <a className="font-medium hover:text-primary" href={j.url} target="_blank" rel="noreferrer">{j.definitionName ?? '—'}</a>
-                          : <span className="font-medium">{j.definitionName ?? '—'}</span>}
+                        <RunLink label={j.definitionName ?? '—'} url={j.url}
+                          target={j.projectId && j.buildId ? { org: j.pool.org, projectId: j.projectId, buildId: j.buildId } : null} />
                         <div className="text-tiny text-default-500">{j.ownerName}</div>
                       </TableCell>
                       <TableCell><OrgChip org={j.pool.org} /></TableCell>
@@ -96,7 +97,7 @@ export default function AgentsPage() {
                                   <span className="text-tiny font-normal text-default-500">{a.status === 'online' ? 'online' : 'offline'}{!a.enabled && ' · deshabilitado'}</span>
                                 </div>
                                 <div className="truncate text-tiny text-default-500">
-                                  {a.currentJob ? <>Ejecutando <b>{a.currentJob.definitionName}</b> · {duration(a.currentJob.assignTime)}</>
+                                  {a.currentJob ? <>Ejecutando <RunLink label={a.currentJob.definitionName ?? "—"} target={a.currentJob.projectId && a.currentJob.buildId ? { org: a.pool.org, projectId: a.currentJob.projectId, buildId: a.currentJob.buildId } : null} /> · {duration(a.currentJob.assignTime)}</>
                                     : a.lastJobFinished ? `Último job ${timeAgo(a.lastJobFinished)}` : a.osDescription}
                                 </div>
                               </div>

@@ -44,6 +44,7 @@ public partial class AzureDevOpsClient(HttpClient http)
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         using var res = await http.SendAsync(req, ct);
+        if (res.StatusCode == HttpStatusCode.NoContent) return (EmptyObject, res.Headers);
         var isJson = res.Content.Headers.ContentType?.MediaType?.Contains("json") == true;
 
         // Un PAT inválido suele devolver 203 + HTML de login en lugar de 401.
@@ -63,6 +64,35 @@ public partial class AzureDevOpsClient(HttpClient http)
         await using var stream = await res.Content.ReadAsStreamAsync(ct);
         using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         return (doc.RootElement.Clone(), res.Headers);
+    }
+
+    private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
+
+    /// <summary>Descarga texto plano (logs). Limita el tamaño para no cargar logs gigantes en memoria.</summary>
+    public async Task<string> GetTextAsync(string url, string pat, CancellationToken ct, int maxChars = 4_000_000)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Basic",
+            Convert.ToBase64String(Encoding.ASCII.GetBytes(":" + pat)));
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/plain"));
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        var media = res.Content.Headers.ContentType?.MediaType ?? "";
+        if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.NonAuthoritativeInformation || media.Contains("html"))
+            throw new DevOpsException("PAT inválido o caducado.", HttpStatusCode.Unauthorized);
+        if (res.StatusCode == HttpStatusCode.Forbidden)
+            throw new DevOpsException("El PAT no tiene permisos para leer los logs (Build: Read).", res.StatusCode);
+        if (res.StatusCode == HttpStatusCode.NotFound)
+            throw new DevOpsException("Log no disponible todavía.", res.StatusCode);
+        if (!res.IsSuccessStatusCode)
+            throw new DevOpsException($"Azure DevOps respondió {(int)res.StatusCode} al leer el log.", res.StatusCode);
+
+        await using var stream = await res.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        var buf = new char[maxChars];
+        var read = 0;
+        int n;
+        while (read < maxChars && (n = await reader.ReadAsync(buf.AsMemory(read, maxChars - read), ct)) > 0) read += n;
+        return new string(buf, 0, read);
     }
 
     public async Task<JsonElement> GetAsync(string url, string pat, CancellationToken ct)
@@ -122,6 +152,30 @@ public partial class AzureDevOpsClient(HttpClient http)
         if (minTime is not null) url += $"&minTime={Esc(minTime.Value.ToString("o"))}";
         if (statusFilter is not null) url += $"&statusFilter={Esc(statusFilter)}";
         return Values(await GetAsync(url, pat, ct));
+    }
+
+    public Task<JsonElement> BuildAsync(string org, string project, int buildId, string pat, CancellationToken ct)
+        => GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/builds/{buildId}?api-version={ApiVersion}", pat, ct);
+
+    /// <summary>Registros del timeline (stages, jobs, tasks). Vacío si la ejecución aún no ha empezado.</summary>
+    public async Task<List<JsonElement>> TimelineAsync(string org, string project, int buildId, string pat, CancellationToken ct)
+    {
+        var body = await GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/builds/{buildId}/timeline?api-version={ApiVersion}", pat, ct);
+        return body.TryGetProperty("records", out var r) && r.ValueKind == JsonValueKind.Array
+            ? r.EnumerateArray().ToList() : new List<JsonElement>();
+    }
+
+    /// <summary>Índice de logs de la ejecución (id + número de líneas).</summary>
+    public async Task<List<JsonElement>> BuildLogsAsync(string org, string project, int buildId, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/builds/{buildId}/logs?api-version={ApiVersion}", pat, ct));
+
+    public Task<string> BuildLogTextAsync(string org, string project, int buildId, int logId, int? startLine, int? endLine,
+        string pat, CancellationToken ct)
+    {
+        var url = $"{Core(org)}/{Esc(project)}/_apis/build/builds/{buildId}/logs/{logId}?api-version={ApiVersion}";
+        if (startLine is not null) url += $"&startLine={startLine}";
+        if (endLine is not null) url += $"&endLine={endLine}";
+        return GetTextAsync(url, pat, ct);
     }
 
     public async Task<List<JsonElement>> UserEntitlementsAsync(string org, string pat, CancellationToken ct)

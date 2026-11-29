@@ -141,7 +141,8 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
         return new JobRequestDto(j.Long("requestId"), j.Str("planType"),
             j.Str("definition", "name"), j.Str("owner", "name"),
             j.Str("owner", "_links", "web", "href") ?? j.Str("definition", "_links", "web", "href"),
-            j.Str("reservedAgent", "name"), j.Date("queueTime"), assign, finish, j.Str("result"), state);
+            j.Str("reservedAgent", "name"), j.Date("queueTime"), assign, finish, j.Str("result"), state,
+            j.Str("scopeId"), j.Str("planType") == "Build" && j.Int("owner", "id") > 0 ? j.Int("owner", "id") : null);
     }
 
     public async Task<Aggregated<AgentPoolDto>> GetAgentsAsync(Guid userId, Guid? orgId, CancellationToken ct)
@@ -173,6 +174,185 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
                 return (IEnumerable<RunDto>)runs;
             }));
         return agg with { Items = agg.Items.OrderByDescending(r => r.QueueTime).Take(1000).ToList() };
+    }
+
+    // ---------------------------------------------------------------- detalle de ejecución
+
+    private const int DefaultTail = 80;
+
+    public async Task<RunDetailsDto?> GetRunDetailsAsync(Guid userId, Guid orgId, string projectId, int buildId, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        var key = $"rundetail:{K(o.Ref.Id)}:{buildId}";
+        if (cache.TryGetValue(key, out RunDetailsDto? hit) && hit is not null) return hit;
+
+        var buildTask = client.BuildAsync(o.Ref.Name, projectId, buildId, o.Pat, ct);
+        var timelineTask = client.TimelineAsync(o.Ref.Name, projectId, buildId, o.Pat, ct);
+        var build = await buildTask;
+        var records = await timelineTask;
+        var run = MapRun(o.Ref, build);
+        var completed = run.Status == "completed";
+
+        // Errores de validación del YAML, etc. (fallos antes de que exista timeline).
+        var buildIssues = build.Prop("validationResults") is { ValueKind: JsonValueKind.Array } vr
+            ? vr.EnumerateArray().Where(v => v.Str("result") is "error" or "warning")
+                .Select(v => new IssueDto(v.Str("result")!, v.Str("message") ?? "")).ToList()
+            : new List<IssueDto>();
+
+        var (stages, byId, parentOf) = BuildTree(records);
+        var tasks = byId.Values.Where(n => n.Type == "Task").ToList();
+        var countable = tasks.Where(t => t.Result is not "skipped").ToList();
+
+        // Índice de logs (líneas por log) para pedir sólo la cola.
+        Dictionary<int, int> lineCounts = new();
+        try
+        {
+            lineCounts = (await client.BuildLogsAsync(o.Ref.Name, projectId, buildId, o.Pat, ct))
+                .GroupBy(l => l.Int("id")).ToDictionary(g => g.Key, g => g.First().Int("lineCount"));
+        }
+        catch (DevOpsException) { /* sin índice: se descarga el log completo y se recorta */ }
+
+        string PathOf(TimelineNodeDto n)
+        {
+            var parts = new List<string>();
+            var cur = parentOf.GetValueOrDefault(n.Id);
+            while (cur is not null)
+            {
+                if (cur.Type is "Stage" or "Job") parts.Insert(0, cur.Name);
+                cur = parentOf.GetValueOrDefault(cur.Id);
+            }
+            return string.Join(" › ", parts);
+        }
+
+        async Task<(LogTailDto? Log, string? Note)> TailOf(TimelineNodeDto n)
+        {
+            if (n.LogId is not { } id) return (null, "El paso todavía no ha publicado log.");
+            try { return (await TailAsync(o, projectId, buildId, id, DefaultTail, lineCounts.GetValueOrDefault(id), ct), null); }
+            catch (DevOpsException ex) { return (null, ex.Message); }
+        }
+
+        // Paso(s) en curso: si su log aún no está disponible se muestra el del último paso terminado del mismo job.
+        var current = new List<StepFocusDto>();
+        foreach (var t in tasks.Where(t => t.State == "inProgress").OrderBy(t => t.StartTime).Take(4))
+        {
+            var (tail, note) = await TailOf(t);
+            if (tail is null || tail.Lines.Count == 0)
+            {
+                var prev = parentOf.GetValueOrDefault(t.Id)?.Children
+                    .Where(c => c.Type == "Task" && c.State == "completed" && c.LogId is not null)
+                    .OrderByDescending(c => c.FinishTime).FirstOrDefault();
+                if (prev is not null)
+                {
+                    var (pt, _) = await TailOf(prev);
+                    if (pt is not null) { tail = pt; note = $"Log en vivo no disponible por API; se muestra el final del paso anterior: «{prev.Name}»."; }
+                }
+            }
+            current.Add(new StepFocusDto(PathOf(t), t, tail, note));
+        }
+
+        // Pasos fallidos (tasks); si no hay ninguno pero un job ha fallado (timeout, agente perdido…), el job.
+        var failedNodes = tasks.Where(t => t.Result == "failed").OrderBy(t => t.FinishTime).ToList();
+        if (failedNodes.Count == 0)
+            failedNodes = byId.Values.Where(n => n.Type == "Job" && n.Result is "failed" or "abandoned").ToList();
+        var failures = new List<StepFocusDto>();
+        foreach (var (f, i) in failedNodes.Take(6).Select((f, i) => (f, i)))
+        {
+            // Sólo se descargan automáticamente los 3 primeros; el resto bajo demanda.
+            var (tail, note) = i < 3 ? await TailOf(f) : (null, null);
+            failures.Add(new StepFocusDto(PathOf(f), f, tail, note));
+        }
+
+        var dto = new RunDetailsDto(run, stages, countable.Count, countable.Count(t => t.State == "completed"),
+            current, failures, buildIssues);
+        cache.Set(key, dto, completed ? TimeSpan.FromMinutes(10) : TimeSpan.FromSeconds(5));
+        return dto;
+    }
+
+    public async Task<LogTailDto?> GetRunLogAsync(Guid userId, Guid orgId, string projectId, int buildId, int logId,
+        int tail, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        tail = Math.Clamp(tail, 20, 2000);
+        var lines = 0;
+        try
+        {
+            lines = (await client.BuildLogsAsync(o.Ref.Name, projectId, buildId, o.Pat, ct))
+                .Where(l => l.Int("id") == logId).Select(l => l.Int("lineCount")).FirstOrDefault();
+        }
+        catch (DevOpsException) { }
+        return await TailAsync(o, projectId, buildId, logId, tail, lines, ct);
+    }
+
+    private async Task<LogTailDto> TailAsync(OrgCtx o, string projectId, int buildId, int logId, int tail, int lineCount,
+        CancellationToken ct)
+    {
+        int start;
+        List<string> lines;
+        if (lineCount > 0)
+        {
+            start = Math.Max(1, lineCount - tail + 1);
+            var text = await client.BuildLogTextAsync(o.Ref.Name, projectId, buildId, logId, start, lineCount, o.Pat, ct);
+            lines = SplitLines(text);
+        }
+        else
+        {
+            var all = SplitLines(await client.BuildLogTextAsync(o.Ref.Name, projectId, buildId, logId, null, null, o.Pat, ct));
+            lineCount = all.Count;
+            start = Math.Max(1, all.Count - tail + 1);
+            lines = all.Skip(start - 1).ToList();
+        }
+        return new LogTailDto(logId, Math.Max(lineCount, lines.Count), start, lines);
+    }
+
+    private static List<string> SplitLines(string text)
+    {
+        var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+        if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+        return lines.Select(l => l.Length > 2000 ? l[..2000] + " …" : l).ToList();
+    }
+
+    /// <summary>
+    /// Convierte los registros planos del timeline en árbol Stage → Job → Task. Los "Phase" se aplanan
+    /// (sus jobs cuelgan del stage) y se descartan checkpoints internos.
+    /// </summary>
+    private static (List<TimelineNodeDto> Roots, Dictionary<string, TimelineNodeDto> ById, Dictionary<string, TimelineNodeDto?> ParentOf)
+        BuildTree(List<JsonElement> records)
+    {
+        var raw = records.Where(r => r.Str("id") is not null).ToDictionary(r => r.Str("id")!, r => r);
+        var kids = raw.Values.ToLookup(r => r.Str("parentId") ?? "");
+        var byId = new Dictionary<string, TimelineNodeDto>();
+        var parentOf = new Dictionary<string, TimelineNodeDto?>();
+        string[] keep = ["Stage", "Phase", "Job", "Task"];
+
+        List<TimelineNodeDto> Build(string parentKey)
+        {
+            var list = new List<TimelineNodeDto>();
+            foreach (var r in kids[parentKey].OrderBy(r => r.Int("order")).ThenBy(r => r.Date("startTime")))
+            {
+                var type = r.Str("type") ?? "";
+                if (!keep.Contains(type)) continue;
+                var id = r.Str("id")!;
+                var children = Build(id);
+                if (type == "Phase") { list.AddRange(children); continue; }
+                var issues = r.Prop("issues") is { ValueKind: JsonValueKind.Array } iss
+                    ? iss.EnumerateArray().Select(i => new IssueDto(i.Str("type") ?? "error", i.Str("message") ?? ""))
+                        .Where(i => i.Message.Length > 0).Take(20).ToList()
+                    : new List<IssueDto>();
+                var node = new TimelineNodeDto(id, type, r.Str("name") ?? "", r.Str("state") ?? "pending", r.Str("result"),
+                    r.Date("startTime"), r.Date("finishTime"), r.Prop("log", "id") is not null ? r.Int("log", "id") : null,
+                    r.Int("errorCount"), r.Int("warningCount"), r.Str("workerName"), issues, children);
+                byId[id] = node;
+                foreach (var c in children) parentOf[c.Id] = node;
+                list.Add(node);
+            }
+            return list;
+        }
+
+        var roots = Build("");
+        foreach (var r in roots) parentOf[r.Id] = null;
+        return (roots, byId, parentOf);
     }
 
     // ---------------------------------------------------------------- analíticas
@@ -249,7 +429,7 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
             var t = g.Count(); var f = g.Count(IsFail);
             return new PipelineStatDto(last.Org, last.ProjectId, last.ProjectName, last.DefinitionId, last.DefinitionName, t, f,
                 t == 0 ? 0 : Math.Round(100.0 * f / t, 1), Avg(g.Select(Dur)), Avg(g.Select(Queue)),
-                last.Result, last.FinishTime, last.Url, last.RequestedFor);
+                last.Result, last.FinishTime, last.Url, last.RequestedFor, last.Id);
         }).ToList();
 
         var byProject = runs.GroupBy(r => (r.Org.Id, r.ProjectName)).Select(g =>
