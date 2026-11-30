@@ -202,6 +202,21 @@ public partial class AzureDevOpsClient(HttpClient http)
     public async Task<List<JsonElement>> ServiceEndpointsAsync(string org, string project, string pat, CancellationToken ct)
         => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/serviceendpoint/endpoints?includeFailed=true&api-version={ApiVersion}", pat, ct));
 
+    /// <summary>Definiciones de build con su última ejecución (y la última completada).</summary>
+    public async Task<List<JsonElement>> BuildDefinitionsAsync(string org, string project, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/definitions?includeLatestBuilds=true&$top=1000&api-version={ApiVersion}", pat, ct));
+
+    /// <summary>Definiciones YAML con todas sus propiedades (fichero YAML y repositorio).</summary>
+    public async Task<List<JsonElement>> YamlDefinitionsAsync(string org, string project, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/definitions?processType=2&includeAllProperties=true&$top=1000&api-version={ApiVersion}", pat, ct));
+
+    public async Task<List<JsonElement>> ReleaseDefinitionsAsync(string org, string project, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/definitions?$expand=environments&$top=1000&api-version={ApiVersion}", pat, ct));
+
+    /// <summary>Últimas releases del proyecto con el estado de cada entorno.</summary>
+    public async Task<List<JsonElement>> RecentReleasesAsync(string org, string project, string pat, CancellationToken ct, int top = 100)
+        => Values(await GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/releases?$top={top}&$expand=environments&queryOrder=descending&api-version={ApiVersion}", pat, ct));
+
     public Task<JsonElement> ReleaseAsync(string org, string project, int releaseId, string pat, CancellationToken ct)
         => GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/releases/{releaseId}?api-version={ApiVersion}", pat, ct);
 

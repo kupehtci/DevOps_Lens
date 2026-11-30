@@ -70,6 +70,23 @@ export interface Repository {
   webUrl?: string; remoteUrl?: string; sshUrl?: string
 }
 
+export interface PipelineRunSummary {
+  id: number; buildNumber?: string; status: string; result?: string | null; startTime?: string; finishTime?: string
+  branch?: string; requestedFor?: string; url?: string
+}
+export interface BuildPipeline {
+  id: number; name: string; folder?: string | null; kind: 'yaml' | 'classic'; yamlPath?: string | null; repository?: string | null
+  queueStatus?: string; latestRun?: PipelineRunSummary | null; webUrl?: string
+}
+export interface ReleaseEnvStatus {
+  environmentId: number; name: string; status: string; releaseId?: number | null; releaseName?: string | null; when?: string | null; url?: string | null
+}
+export interface ReleasePipeline {
+  id: number; name: string; folder?: string | null; webUrl?: string; lastReleaseId?: number | null; lastReleaseName?: string | null
+  lastReleaseOn?: string | null; environments: ReleaseEnvStatus[]
+}
+export interface ProjectPipelines { builds: BuildPipeline[]; releases: ReleasePipeline[]; buildError?: string | null; releaseError?: string | null }
+
 export interface Tech {
   name: string; version?: string | null; role: 'principal' | 'secundaria' | 'infra'; evidence: string
   category: 'lang' | 'framework' | 'script' | 'infra'

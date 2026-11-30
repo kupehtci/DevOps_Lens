@@ -89,6 +89,18 @@ public static class DevOpsEndpoints
             return Results.Ok(await s.SearchFilesAsync(p.UserId(), orgId, pattern, content ?? false, refresh ?? false, ct));
         });
 
+        g.MapGet("/projects/{orgId:guid}/{projectId}/pipelines", async (Guid orgId, string projectId, ClaimsPrincipal p,
+            DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var d = await s.GetProjectPipelinesAsync(p.UserId(), orgId, projectId, ct);
+                return d is null ? Results.NotFound() : Results.Ok(d);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
         g.MapGet("/projects/{orgId:guid}/{projectId}/repos", async (Guid orgId, string projectId, ClaimsPrincipal p,
             DevOpsService s, CancellationToken ct) =>
         {

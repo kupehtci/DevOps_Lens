@@ -112,6 +112,80 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
             .OrderBy(r => r.IsDisabled).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList());
     }
 
+    // ---------------------------------------------------------------- pipelines de un proyecto
+
+    public async Task<ProjectPipelinesDto?> GetProjectPipelinesAsync(Guid userId, Guid orgId, string projectId, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        return await Cached($"pipelines:{K(o.Ref.Id)}:{projectId}", TimeSpan.FromSeconds(60), async () =>
+        {
+            var defsT = client.BuildDefinitionsAsync(o.Ref.Name, projectId, o.Pat, ct);
+            var yamlT = client.YamlDefinitionsAsync(o.Ref.Name, projectId, o.Pat, ct);
+            var relDefsT = client.ReleaseDefinitionsAsync(o.Ref.Name, projectId, o.Pat, ct);
+            var relsT = client.RecentReleasesAsync(o.Ref.Name, projectId, o.Pat, ct);
+
+            List<BuildPipelineDto> builds = []; string? buildError = null;
+            try
+            {
+                var yaml = (await yamlT).ToDictionary(d => d.Int("id"));
+                builds = (await defsT).Select(d =>
+                {
+                    var id = d.Int("id");
+                    var isYaml = yaml.TryGetValue(id, out var full);
+                    var last = d.Prop("latestBuild") ?? d.Prop("latestCompletedBuild");
+                    var run = last is { } b ? new PipelineRunSummaryDto(b.Int("id"), b.Str("buildNumber"), b.Str("status") ?? "",
+                        b.Str("result"), b.Date("startTime"), b.Date("finishTime"), b.Str("sourceBranch")?.Replace("refs/heads/", ""),
+                        b.Str("requestedFor", "displayName"), b.Str("_links", "web", "href")) : null;
+                    return new BuildPipelineDto(id, d.Str("name") ?? "", Folder(d.Str("path")), isYaml ? "yaml" : "classic",
+                        isYaml ? full.Str("process", "yamlFilename") : null,
+                        isYaml ? full.Str("repository", "name") : null,
+                        d.Str("queueStatus"), run, d.Str("_links", "web", "href"));
+                }).OrderBy(b => b.Folder ?? "").ThenBy(b => b.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch (DevOpsException ex) { buildError = ex.Message; }
+
+            List<ReleasePipelineDto> releases = []; string? releaseError = null;
+            try
+            {
+                var defs = await relDefsT;
+                var recent = await relsT;
+                releases = defs.Select(d =>
+                {
+                    var id = d.Int("id");
+                    var ofDef = recent.Where(r => r.Int("releaseDefinition", "id") == id).ToList();
+                    var envs = d.Prop("environments") is { ValueKind: JsonValueKind.Array } ea
+                        ? ea.EnumerateArray().OrderBy(e => e.Int("rank")).Select(e =>
+                        {
+                            var name = e.Str("name") ?? "";
+                            // La release más reciente que llegó a ejecutarse en este entorno.
+                            foreach (var r in ofDef)
+                                if (r.Prop("environments") is { ValueKind: JsonValueKind.Array } re)
+                                    foreach (var env in re.EnumerateArray())
+                                        if ((env.Int("definitionEnvironmentId") == e.Int("id") || env.Str("name") == name)
+                                            && env.Str("status") is { } st && st is not ("notStarted" or "undefined"))
+                                            return new ReleaseEnvStatusDto(env.Int("id"), name, st, r.Int("id"), r.Str("name"),
+                                                env.Date("modifiedOn") ?? r.Date("createdOn"), r.Str("_links", "web", "href"));
+                            return new ReleaseEnvStatusDto(0, name, "notStarted", null, null, null, null);
+                        }).ToList()
+                        : new List<ReleaseEnvStatusDto>();
+                    var lastRel = ofDef.FirstOrDefault();
+                    return new ReleasePipelineDto(id, d.Str("name") ?? "", Folder(d.Str("path")), d.Str("_links", "web", "href"),
+                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Int("id"),
+                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Str("name"),
+                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Date("createdOn"), envs);
+                }).OrderBy(r => r.Folder ?? "").ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch (DevOpsException ex)
+            {
+                releaseError = $"No se pudieron leer las releases (¿falta el permiso Release (Read)?): {ex.Message}";
+            }
+            return new ProjectPipelinesDto(builds, releases, buildError, releaseError);
+        });
+
+        static string? Folder(string? path) => path is null or "\\" or "\\\\" ? null : path.Trim('\\');
+    }
+
     // ---------------------------------------------------------------- topología
 
     /// <summary>

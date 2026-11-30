@@ -45,6 +45,19 @@ public record TechDto(string Name, string? Version, string? Role, string Evidenc
 public record RepoTopologyDto(OrgRef Org, string? ProjectId, string ProjectName, string RepoId, string RepoName,
     string? Branch, string? WebUrl, long Size, int FileCount, List<TechDto> Techs, string? Error, bool Empty);
 
+// ---------- Pipelines de un proyecto ----------
+public record PipelineRunSummaryDto(int Id, string? BuildNumber, string Status, string? Result, DateTime? StartTime,
+    DateTime? FinishTime, string? Branch, string? RequestedFor, string? Url);
+public record BuildPipelineDto(int Id, string Name, string? Folder, string Kind, string? YamlPath, string? Repository,
+    string? QueueStatus, PipelineRunSummaryDto? LatestRun, string? WebUrl);
+/// <summary>Estado de un entorno en la última release que llegó a desplegarse en él.</summary>
+public record ReleaseEnvStatusDto(int EnvironmentId, string Name, string Status, int? ReleaseId, string? ReleaseName,
+    DateTime? When, string? Url);
+public record ReleasePipelineDto(int Id, string Name, string? Folder, string? WebUrl, int? LastReleaseId,
+    string? LastReleaseName, DateTime? LastReleaseOn, List<ReleaseEnvStatusDto> Environments);
+public record ProjectPipelinesDto(List<BuildPipelineDto> Builds, List<ReleasePipelineDto> Releases, string? BuildError,
+    string? ReleaseError);
+
 // ---------- Agentes ----------
 public record AgentPoolDto(OrgRef Org, int Id, string Name, bool IsHosted, List<AgentDto> Agents,
     List<JobRequestDto> Jobs);
