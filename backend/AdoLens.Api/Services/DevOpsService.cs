@@ -170,10 +170,23 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
                         }).ToList()
                         : new List<ReleaseEnvStatusDto>();
                     var lastRel = ofDef.FirstOrDefault();
+                    // Artefactos: de dónde sale lo que se despliega (pipeline de build, repo Git, feed, contenedor…).
+                    var artifacts = d.Prop("artifacts") is { ValueKind: JsonValueKind.Array } aa
+                        ? aa.EnumerateArray().Select(a =>
+                        {
+                            var type = a.Str("type") ?? "";
+                            var isBuild = type.Equals("Build", StringComparison.OrdinalIgnoreCase);
+                            int? srcId = isBuild && int.TryParse(a.Str("definitionReference", "definition", "id"), out var n) ? n : null;
+                            return new ReleaseArtifactDto(a.Str("alias") ?? "", type, a.Bool("isPrimary"), srcId,
+                                a.Str("definitionReference", "definition", "name"),
+                                a.Str("definitionReference", "project", "id"), a.Str("definitionReference", "project", "name"),
+                                a.Str("definitionReference", "defaultVersionBranch", "name") ?? a.Str("definitionReference", "branches", "name"));
+                        }).ToList()
+                        : new List<ReleaseArtifactDto>();
                     return new ReleasePipelineDto(id, d.Str("name") ?? "", Folder(d.Str("path")), d.Str("_links", "web", "href"),
                         lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Int("id"),
                         lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Str("name"),
-                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Date("createdOn"), envs);
+                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Date("createdOn"), envs, artifacts);
                 }).OrderBy(r => r.Folder ?? "").ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
             }
             catch (DevOpsException ex)

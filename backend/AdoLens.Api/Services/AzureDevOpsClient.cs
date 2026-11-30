@@ -211,7 +211,7 @@ public partial class AzureDevOpsClient(HttpClient http)
         => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/definitions?processType=2&includeAllProperties=true&$top=1000&api-version={ApiVersion}", pat, ct));
 
     public async Task<List<JsonElement>> ReleaseDefinitionsAsync(string org, string project, string pat, CancellationToken ct)
-        => Values(await GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/definitions?$expand=environments&$top=1000&api-version={ApiVersion}", pat, ct));
+        => Values(await GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/definitions?$expand=environments,artifacts&$top=1000&api-version={ApiVersion}", pat, ct));
 
     /// <summary>Últimas releases del proyecto con el estado de cada entorno.</summary>
     public async Task<List<JsonElement>> RecentReleasesAsync(string org, string project, string pat, CancellationToken ct, int top = 100)

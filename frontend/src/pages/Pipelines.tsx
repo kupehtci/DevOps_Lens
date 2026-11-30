@@ -1,9 +1,10 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Button, Chip, Input, Pagination, Spinner, Tooltip } from '@heroui/react'
+import { Button, Chip, Input, Pagination, Spinner, Switch, Tooltip } from '@heroui/react'
+import { RelationsMap } from '../components/PipelineRelations'
 import {
   AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, FileCode2, Folder,
-  GitBranch, Loader2, PauseCircle, Rocket, Search, ShieldAlert, XCircle,
+  GitBranch, GitMerge, Loader2, PauseCircle, Rocket, Search, ShieldAlert, XCircle,
 } from 'lucide-react'
 import { api, withOrg, type Aggregated, type BuildPipeline, type OrgRef, type Project, type ProjectPipelines, type ReleaseEnvStatus, type ReleasePipeline } from '../lib/api'
 import { useOrgFilter } from '../lib/context'
@@ -18,6 +19,8 @@ export default function PipelinesPage() {
   const [q, setQ] = useState('')
   const [page, setPage] = useState(1)
   const [open, setOpen] = useState<Set<string>>(new Set())
+  const [relations, setRelations] = useState(() => { try { return localStorage.getItem('adolens.pipelineRelations') === '1' } catch { return false } })
+  const setRel = (v: boolean) => { setRelations(v); try { localStorage.setItem('adolens.pipelineRelations', v ? '1' : '0') } catch { /* ignore */ } }
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ['projects', orgId], queryFn: () => api.get<Aggregated<Project>>(withOrg('/api/projects', orgId)),
   })
@@ -40,6 +43,9 @@ export default function PipelinesPage() {
         <Input className="max-w-sm" size="sm" placeholder="Buscar proyecto…" startContent={<Search size={16} />}
           value={q} onValueChange={(v) => { setQ(v); setPage(1) }} isClearable onClear={() => setQ('')} />
         <span className="text-small text-default-500">{rows.length} proyectos</span>
+        <Switch size="sm" isSelected={relations} onValueChange={setRel}>
+          <span className="text-small">Mostrar relaciones YAML → Release</span>
+        </Switch>
         <Tooltip content="Carga las pipelines de todos los proyectos de esta página">
           <Button size="sm" variant="flat" className="ml-auto"
             onPress={() => setOpen(allOpen ? new Set() : new Set([...open, ...visible.map(key)]))}>
@@ -62,7 +68,7 @@ export default function PipelinesPage() {
                   <OrgChip org={p.org} />
                   {isOpen && <ProjectCounts org={p.org} projectId={p.id} />}
                 </button>
-                {isOpen && <div className="border-t border-divider px-4 py-3"><ProjectPipelinesPanel org={p.org} projectId={p.id} /></div>}
+                {isOpen && <div className="border-t border-divider px-4 py-3"><ProjectPipelinesPanel org={p.org} projectId={p.id} relations={relations} /></div>}
               </div>
             )
           })}
@@ -96,7 +102,7 @@ function ProjectCounts({ org, projectId }: { org: OrgRef; projectId: string }) {
   )
 }
 
-function ProjectPipelinesPanel({ org, projectId }: { org: OrgRef; projectId: string }) {
+function ProjectPipelinesPanel({ org, projectId, relations }: { org: OrgRef; projectId: string; relations: boolean }) {
   const { data, isLoading, error } = usePipelines(org, projectId)
   if (isLoading) return <div className="flex items-center gap-2 text-small text-default-500"><Spinner size="sm" /> Cargando pipelines…</div>
   if (error) return <div className="flex items-center gap-2 text-small text-warning"><ShieldAlert size={14} />{(error as Error).message}</div>
@@ -106,6 +112,11 @@ function ProjectPipelinesPanel({ org, projectId }: { org: OrgRef; projectId: str
 
   return (
     <div className="flex flex-col gap-5">
+      {relations && !data.buildError && !data.releaseError && (
+        <Section icon={<GitMerge size={15} />} title="Relaciones YAML → Release" count={data.releases.length}>
+          <RelationsMap org={org} projectId={projectId} builds={data.builds} releases={data.releases} />
+        </Section>
+      )}
       <Section icon={<FileCode2 size={15} />} title="Pipelines YAML" count={yaml.length} error={data.buildError}>
         {yaml.length === 0 ? <None>Sin pipelines YAML.</None> : <BuildTable org={org} projectId={projectId} rows={yaml} />}
       </Section>

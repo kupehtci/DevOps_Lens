@@ -54,7 +54,11 @@ public record BuildPipelineDto(int Id, string Name, string? Folder, string Kind,
 public record ReleaseEnvStatusDto(int EnvironmentId, string Name, string Status, int? ReleaseId, string? ReleaseName,
     DateTime? When, string? Url);
 public record ReleasePipelineDto(int Id, string Name, string? Folder, string? WebUrl, int? LastReleaseId,
-    string? LastReleaseName, DateTime? LastReleaseOn, List<ReleaseEnvStatusDto> Environments);
+    string? LastReleaseName, DateTime? LastReleaseOn, List<ReleaseEnvStatusDto> Environments,
+    List<ReleaseArtifactDto>? Artifacts = null);
+/// <summary>Origen de un artefacto de release. Para Type=Build, SourceDefinitionId es la pipeline que lo compila.</summary>
+public record ReleaseArtifactDto(string Alias, string Type, bool IsPrimary, int? SourceDefinitionId, string? SourceName,
+    string? SourceProjectId, string? SourceProjectName, string? Branch);
 public record ProjectPipelinesDto(List<BuildPipelineDto> Builds, List<ReleasePipelineDto> Releases, string? BuildError,
     string? ReleaseError);
 

@@ -83,7 +83,12 @@ export interface ReleaseEnvStatus {
 }
 export interface ReleasePipeline {
   id: number; name: string; folder?: string | null; webUrl?: string; lastReleaseId?: number | null; lastReleaseName?: string | null
-  lastReleaseOn?: string | null; environments: ReleaseEnvStatus[]
+  lastReleaseOn?: string | null; environments: ReleaseEnvStatus[]; artifacts?: ReleaseArtifact[] | null
+}
+/** Origen de un artefacto. Para type=Build, sourceDefinitionId es la pipeline que lo compila. */
+export interface ReleaseArtifact {
+  alias: string; type: string; isPrimary: boolean; sourceDefinitionId?: number | null; sourceName?: string | null
+  sourceProjectId?: string | null; sourceProjectName?: string | null; branch?: string | null
 }
 export interface ProjectPipelines { builds: BuildPipeline[]; releases: ReleasePipeline[]; buildError?: string | null; releaseError?: string | null }
 
