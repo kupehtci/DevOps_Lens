@@ -71,7 +71,12 @@ using (var scope = app.Services.CreateScope())
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     for (var attempt = 1; ; attempt++)
     {
-        try { await db.Database.EnsureCreatedAsync(); break; }
+        try
+        {
+            await db.Database.EnsureCreatedAsync();
+            await db.Database.ExecuteSqlRawAsync(AppDbContext.AccessTablesSql);
+            break;
+        }
         catch (Exception ex) when (attempt < 15)
         {
             app.Logger.LogWarning("Base de datos no disponible ({Msg}). Reintento {N}...", ex.Message, attempt);
@@ -90,5 +95,6 @@ app.MapGet("/api/health", () => Results.Ok(new { status = "ok" }));
 app.MapAuth();
 app.MapOrganizations();
 app.MapDevOps();
+app.MapAccess();
 
 app.Run();

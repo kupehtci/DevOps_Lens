@@ -40,6 +40,7 @@ public partial class AzureDevOpsClient(HttpClient http)
     {
         using var req = new HttpRequestMessage(method, url);
         if (body is not null) req.Content = JsonContent.Create(body);
+        else if (method == HttpMethod.Put || method == HttpMethod.Post) req.Content = new ByteArrayContent([]);
         req.Headers.Authorization = new AuthenticationHeaderValue("Basic",
             Convert.ToBase64String(Encoding.ASCII.GetBytes(":" + pat)));
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
@@ -319,6 +320,31 @@ public partial class AzureDevOpsClient(HttpClient http)
         }
         return result;
     }
+
+    // ---------------- Escritura de accesos (Graph / User Entitlements) ----------------
+
+    /// <summary>Búsqueda de usuarios y grupos (incluye Entra ID) por nombre o email.</summary>
+    public async Task<List<JsonElement>> SubjectQueryAsync(string org, string query, string pat, CancellationToken ct)
+        => Values((await SendAsync(HttpMethod.Post, $"{Vssps(org)}/_apis/graph/subjectquery?api-version=7.1-preview.1", pat,
+            new { query, subjectKind = new[] { "User", "Group" } }, ct)).Body);
+
+    /// <summary>Añade un usuario o grupo a un grupo (idempotente).</summary>
+    public Task AddMembershipAsync(string org, string subject, string container, string pat, CancellationToken ct)
+        => SendAsync(HttpMethod.Put,
+            $"{Vssps(org)}/_apis/graph/memberships/{Esc(subject)}/{Esc(container)}?api-version=7.1-preview.1", pat, null, ct);
+
+    public Task RemoveMembershipAsync(string org, string subject, string container, string pat, CancellationToken ct)
+        => SendAsync(HttpMethod.Delete,
+            $"{Vssps(org)}/_apis/graph/memberships/{Esc(subject)}/{Esc(container)}?api-version=7.1-preview.1", pat, null, ct);
+
+    /// <summary>Invita (da de alta) un usuario en la organización con el nivel de acceso indicado.</summary>
+    public async Task<JsonElement> AddUserEntitlementAsync(string org, string principalName, string licenseType, string pat, CancellationToken ct)
+        => (await SendAsync(HttpMethod.Post, $"{Vsaex(org)}/_apis/userentitlements?api-version=7.1-preview.3", pat, new
+        {
+            accessLevel = new { accountLicenseType = licenseType },
+            user = new { principalName, subjectKind = "user" },
+            projectEntitlements = Array.Empty<object>(),
+        }, ct)).Body;
 
     private static List<JsonElement> Values(JsonElement body)
         => body.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.Array

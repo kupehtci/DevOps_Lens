@@ -11,7 +11,7 @@ namespace AdoLens.Api.Services;
 /// Agrega datos de todas las organizaciones del usuario. Cada organización se consulta
 /// en paralelo y sus errores se devuelven aparte para no bloquear al resto.
 /// </summary>
-public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsClient client, IMemoryCache cache,
+public partial class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsClient client, IMemoryCache cache,
     ILogger<DevOpsService> log)
 {
     private record OrgCtx(DevOpsOrganization Entity, OrgRef Ref, string Pat);
@@ -1067,11 +1067,14 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
     public async Task<Aggregated<DevOpsUserDto>> GetUsersAsync(Guid userId, Guid? orgId, CancellationToken ct)
     {
         var orgs = await LoadOrgsAsync(userId, orgId, ct);
-        return await ForEachOrgAsync<DevOpsUserDto>(orgs, async o => await Cached($"users:{K(o.Ref.Id)}", TimeSpan.FromMinutes(5),
+        return await ForEachOrgAsync<DevOpsUserDto>(orgs, async o => await UsersOfAsync(o, ct));
+    }
+
+    private Task<List<DevOpsUserDto>> UsersOfAsync(OrgCtx o, CancellationToken ct)
+        => Cached($"users:{K(o.Ref.Id)}", TimeSpan.FromMinutes(5),
             async () => (await client.UserEntitlementsAsync(o.Ref.Name, o.Pat, ct))
                 .Select(e => MapUser(o.Ref, e))
-                .OrderBy(u => u.DisplayName, StringComparer.OrdinalIgnoreCase).ToList()));
-    }
+                .OrderBy(u => u.DisplayName, StringComparer.OrdinalIgnoreCase).ToList());
 
     private record GroupInfo(string Descriptor, string DisplayName, string? PrincipalName, string? Description,
         string? Domain, string? ProjectName);

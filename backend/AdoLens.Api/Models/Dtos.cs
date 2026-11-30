@@ -123,3 +123,31 @@ public record GroupDto(string Descriptor, string DisplayName, string? PrincipalN
 public record OverviewDto(List<OrgOverviewDto> Orgs);
 public record OrgOverviewDto(OrgRef Org, bool Ok, string? Error, int Projects, int AgentsOnline, int AgentsOffline,
     int AgentsBusy, int RunningJobs, int QueuedJobs, DateTime? PatExpiresAt);
+
+// ---------- Gestión de accesos (escritura) ----------
+public record AccessGroupDto(string Descriptor, string Name, string? Description);
+public record AccessProjectGroupsDto(string ProjectId, string ProjectName, List<AccessGroupDto> Groups, string? Error);
+public record AccessSubjectDto(string? Descriptor, string Name, string? Email, string Kind, string? Origin);
+
+public record AccessTarget(string ProjectId, string ProjectName, string GroupDescriptor, string GroupName);
+public record AccessPlanRequest(string Action, List<string> Subjects, List<AccessTarget> Targets);
+/// <summary>Status: ok | notInOrg (se puede invitar) | notFound | ambiguous</summary>
+public record PlanSubjectDto(string Input, string? Descriptor, string Name, string? Email, string Kind, string Status, string? Note);
+/// <summary>State: member | add | invite | remove | notMember | error</summary>
+public record PlanCellDto(int Subject, int Target, string State);
+public record AccessPlanDto(string Action, List<PlanSubjectDto> Subjects, List<AccessTarget> Targets, List<PlanCellDto> Cells,
+    List<string> Warnings);
+
+public record AccessApplyOp(string Action, string? SubjectDescriptor, string SubjectName, string? InviteEmail,
+    string ProjectName, string GroupDescriptor, string GroupName);
+public record AccessApplyRequest(Guid? BatchId, string Kind, string? License, List<AccessApplyOp> Ops);
+/// <summary>Status: done | already | error</summary>
+public record AccessOpResultDto(int Index, string Status, string? Error, string? SubjectDescriptor);
+public record AccessApplyResultDto(Guid BatchId, List<AccessOpResultDto> Results);
+
+public record AccessOpDto(string Action, string SubjectName, string ProjectName, string GroupName, string Status,
+    string? Error, bool Invited);
+public record AccessBatchDto(Guid Id, Guid OrgId, string OrgName, string Kind, DateTime CreatedAt, DateTime? UndoneAt,
+    Guid? UndoOfBatchId, int Done, int Already, int Failed, List<AccessOpDto> Operations);
+
+public record SubjectGroupDto(string GroupDescriptor, string GroupName, string? ProjectId, string ProjectName, string? Description);

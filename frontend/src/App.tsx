@@ -12,6 +12,7 @@ import FileSearchPage from './pages/FileSearch'
 import ServiceConnectionsPage from './pages/ServiceConnections'
 import TopologyPage from './pages/Topology'
 import PipelinesPage from './pages/Pipelines'
+import AccessPage from './pages/Access'
 import UsersPage from './pages/Users'
 import OrganizationsPage from './pages/Organizations'
 
@@ -41,6 +42,7 @@ export default function App() {
         <Route path="projects/service-connections" element={<ServiceConnectionsPage />} />
         <Route path="projects/topology" element={<TopologyPage />} />
         <Route path="projects/pipelines" element={<PipelinesPage />} />
+        <Route path="projects/access" element={<AccessPage />} />
         <Route path="users" element={<UsersPage />} />
         <Route path="organizations" element={<OrganizationsPage />} />
       </Route>

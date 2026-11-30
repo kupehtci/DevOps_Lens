@@ -38,10 +38,63 @@ public class DevOpsOrganization
     public string? LastError { get; set; }
 }
 
+/// <summary>Lote de cambios de accesos aplicado desde la app (registro de auditoría).</summary>
+public class AccessBatch
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public Guid OrgId { get; set; }
+    public string OrgName { get; set; } = "";
+    /// <summary>add | remove | undo</summary>
+    public string Kind { get; set; } = "";
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime? UndoneAt { get; set; }
+    public Guid? UndoOfBatchId { get; set; }
+    public List<AccessOperation> Operations { get; set; } = new();
+}
+
+public class AccessOperation
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BatchId { get; set; }
+    /// <summary>add | remove</summary>
+    public string Action { get; set; } = "";
+    public string SubjectDescriptor { get; set; } = "";
+    public string SubjectName { get; set; } = "";
+    public string GroupDescriptor { get; set; } = "";
+    public string GroupName { get; set; } = "";
+    public string ProjectName { get; set; } = "";
+    /// <summary>done (cambio real) | already (no hacía falta) | error</summary>
+    public string Status { get; set; } = "";
+    public string? Error { get; set; }
+    public bool Invited { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+}
+
 public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
 {
     public DbSet<AppUser> Users => Set<AppUser>();
     public DbSet<DevOpsOrganization> Organizations => Set<DevOpsOrganization>();
+    public DbSet<AccessBatch> AccessBatches => Set<AccessBatch>();
+    public DbSet<AccessOperation> AccessOperations => Set<AccessOperation>();
+
+    /// <summary>
+    /// EnsureCreated no añade tablas a una base ya existente: las tablas de accesos se crean aquí de forma idempotente.
+    /// </summary>
+    public const string AccessTablesSql = """
+        CREATE TABLE IF NOT EXISTS access_batches (
+            "Id" uuid PRIMARY KEY, "UserId" uuid NOT NULL REFERENCES users("Id") ON DELETE CASCADE,
+            "OrgId" uuid NOT NULL, "OrgName" varchar(128) NOT NULL, "Kind" varchar(16) NOT NULL,
+            "CreatedAt" timestamp with time zone NOT NULL, "UndoneAt" timestamp with time zone NULL, "UndoOfBatchId" uuid NULL);
+        CREATE INDEX IF NOT EXISTS "IX_access_batches_UserId_CreatedAt" ON access_batches ("UserId", "CreatedAt");
+        CREATE TABLE IF NOT EXISTS access_operations (
+            "Id" uuid PRIMARY KEY, "BatchId" uuid NOT NULL REFERENCES access_batches("Id") ON DELETE CASCADE,
+            "Action" varchar(16) NOT NULL, "SubjectDescriptor" varchar(512) NOT NULL, "SubjectName" varchar(256) NOT NULL,
+            "GroupDescriptor" varchar(512) NOT NULL, "GroupName" varchar(256) NOT NULL, "ProjectName" varchar(256) NOT NULL,
+            "Status" varchar(16) NOT NULL, "Error" text NULL, "Invited" boolean NOT NULL,
+            "CreatedAt" timestamp with time zone NOT NULL);
+        CREATE INDEX IF NOT EXISTS "IX_access_operations_BatchId" ON access_operations ("BatchId");
+        """;
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -64,6 +117,28 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.Property(x => x.Color).HasMaxLength(16);
             e.HasOne(x => x.User).WithMany(u => u.Organizations)
                 .HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        b.Entity<AccessBatch>(e =>
+        {
+            e.ToTable("access_batches");
+            e.HasIndex(x => new { x.UserId, x.CreatedAt });
+            e.Property(x => x.OrgName).HasMaxLength(128);
+            e.Property(x => x.Kind).HasMaxLength(16);
+            e.HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+            e.HasMany(x => x.Operations).WithOne().HasForeignKey(x => x.BatchId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        b.Entity<AccessOperation>(e =>
+        {
+            e.ToTable("access_operations");
+            e.Property(x => x.Action).HasMaxLength(16);
+            e.Property(x => x.Status).HasMaxLength(16);
+            e.Property(x => x.SubjectDescriptor).HasMaxLength(512);
+            e.Property(x => x.GroupDescriptor).HasMaxLength(512);
+            e.Property(x => x.SubjectName).HasMaxLength(256);
+            e.Property(x => x.GroupName).HasMaxLength(256);
+            e.Property(x => x.ProjectName).HasMaxLength(256);
         });
     }
 }

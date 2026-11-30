@@ -199,3 +199,29 @@ export interface OrgOverview {
   org: OrgRef; ok: boolean; error?: string; projects: number; agentsOnline: number; agentsOffline: number
   agentsBusy: number; runningJobs: number; queuedJobs: number; patExpiresAt?: string
 }
+
+// ---------- Gestión de accesos ----------
+export interface AccessGroup { descriptor: string; name: string; description?: string | null }
+export interface AccessProjectGroups { projectId: string; projectName: string; groups: AccessGroup[]; error?: string | null }
+export interface AccessSubject { descriptor?: string | null; name: string; email?: string | null; kind: 'user' | 'group'; origin?: string | null }
+export interface AccessTarget { projectId: string; projectName: string; groupDescriptor: string; groupName: string }
+export type PlanSubjectStatus = 'ok' | 'notInOrg' | 'notFound' | 'ambiguous'
+export interface PlanSubject {
+  input: string; descriptor?: string | null; name: string; email?: string | null; kind: 'user' | 'group'
+  status: PlanSubjectStatus; note?: string | null
+}
+export type PlanCellState = 'member' | 'add' | 'invite' | 'remove' | 'notMember' | 'error'
+export interface PlanCell { subject: number; target: number; state: PlanCellState }
+export interface AccessPlan { action: 'add' | 'remove'; subjects: PlanSubject[]; targets: AccessTarget[]; cells: PlanCell[]; warnings: string[] }
+export interface AccessApplyOp {
+  action: 'add' | 'remove'; subjectDescriptor?: string | null; subjectName: string; inviteEmail?: string | null
+  projectName: string; groupDescriptor: string; groupName: string
+}
+export interface AccessOpResult { index: number; status: 'done' | 'already' | 'error'; error?: string | null; subjectDescriptor?: string | null }
+export interface AccessApplyResult { batchId: string; results: AccessOpResult[] }
+export interface AccessOp { action: string; subjectName: string; projectName: string; groupName: string; status: string; error?: string | null; invited: boolean }
+export interface AccessBatch {
+  id: string; orgId: string; orgName: string; kind: 'add' | 'remove' | 'clone' | 'undo'; createdAt: string; undoneAt?: string | null
+  undoOfBatchId?: string | null; done: number; already: number; failed: number; operations: AccessOp[]
+}
+export interface SubjectGroup { groupDescriptor: string; groupName: string; projectId?: string | null; projectName: string; description?: string | null }
