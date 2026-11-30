@@ -8,6 +8,10 @@ import AgentsPage from './pages/Agents'
 import RunsPage from './pages/Runs'
 import AnalyticsPage from './pages/Analytics'
 import ProjectsPage from './pages/Projects'
+import FileSearchPage from './pages/FileSearch'
+import ServiceConnectionsPage from './pages/ServiceConnections'
+import TopologyPage from './pages/Topology'
+import PipelinesPage from './pages/Pipelines'
 import UsersPage from './pages/Users'
 import OrganizationsPage from './pages/Organizations'
 
@@ -33,6 +37,10 @@ export default function App() {
         <Route path="runs" element={<RunsPage />} />
         <Route path="analytics" element={<AnalyticsPage />} />
         <Route path="projects" element={<ProjectsPage />} />
+        <Route path="projects/files" element={<FileSearchPage />} />
+        <Route path="projects/service-connections" element={<ServiceConnectionsPage />} />
+        <Route path="projects/topology" element={<TopologyPage />} />
+        <Route path="projects/pipelines" element={<PipelinesPage />} />
         <Route path="users" element={<UsersPage />} />
         <Route path="organizations" element={<OrganizationsPage />} />
       </Route>

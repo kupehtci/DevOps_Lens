@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Alert, Button, Chip, Select, SelectItem, Spinner } from '@heroui/react'
-import { CheckCircle2, CircleDashed, Clock, Loader2, RefreshCw, XCircle, AlertTriangle, Ban } from 'lucide-react'
+import { CheckCircle2, CircleDashed, Clock, Loader2, RefreshCw, XCircle, AlertTriangle, Ban, Hourglass } from 'lucide-react'
 import type { OrgError, OrgRef } from '../lib/api'
 import { useOrgFilter, useOrganizations } from '../lib/context'
 
@@ -27,6 +27,7 @@ export function ResultChip({ status, result }: { status?: string; result?: strin
     notStarted: { label: 'En cola', color: 'default', icon: <Clock size={14} /> },
     queued: { label: 'En cola', color: 'default', icon: <Clock size={14} /> },
     cancelling: { label: 'Cancelando', color: 'default', icon: <Ban size={14} /> },
+    waitingApproval: { label: 'Esperando aprobación', color: 'warning', icon: <Hourglass size={14} /> },
   }
   const m = map[key] ?? { label: key || '—', color: 'default' as const, icon: <CircleDashed size={14} /> }
   return <Chip size="sm" variant="flat" color={m.color} startContent={m.icon}>{m.label}</Chip>

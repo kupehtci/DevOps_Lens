@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { RunLink } from '../components/RunDetails'
+import { KindChip, RunLink, targetOf } from '../components/RunDetails'
 import { useQuery } from '@tanstack/react-query'
 import {
   Card, CardBody, CardHeader, Progress, Tab, Table, TableBody, TableCell, TableColumn, TableHeader, TableRow, Tabs,
@@ -156,7 +156,7 @@ export default function AnalyticsPage() {
                     <TableBody emptyContent="Sin fallos.">
                       {data.recentFailures.map((r) => (
                         <TableRow key={`${r.org.id}-${r.id}`}>
-                          <TableCell><RunLink label={r.definitionName} url={r.url} target={r.projectId ? { org: r.org, projectId: r.projectId, buildId: r.id } : null} /><div className="text-tiny text-default-500">#{r.buildNumber}</div></TableCell>
+                          <TableCell><div className="flex items-center gap-2"><KindChip kind={r.kind} /><RunLink label={r.definitionName} url={r.url} target={targetOf(r)} /></div><div className="text-tiny text-default-500">{r.kind === 'release' ? `${r.buildNumber} → ${r.environmentName}` : `#${r.buildNumber}`}</div></TableCell>
                           <TableCell><div className="flex items-center gap-2"><OrgChip org={r.org} /><span className="text-small">{r.projectName}</span></div></TableCell>
                           <TableCell className="text-small">{r.requestedFor}</TableCell>
                           <TableCell className="text-small">{timeAgo(r.finishTime)}</TableCell>
@@ -192,8 +192,10 @@ function PipelineTable({ rows, mode, empty }: { rows: PipelineStat[]; mode: Mode
   const items = rows.map((p) => ({ ...p, key: `${p.org.id}-${p.projectName}-${p.definitionId}` }))
   const cell = (p: PipelineStat, k: string): ReactNode => {
     switch (k) {
-      case 'pipeline': return <RunLink label={p.definitionName} url={p.lastUrl}
-        target={p.projectId && p.lastBuildId ? { org: p.org, projectId: p.projectId, buildId: p.lastBuildId } : null} />
+      case 'pipeline': return <div className="flex items-center gap-2"><KindChip kind={p.kind} /><RunLink label={p.definitionName} url={p.lastUrl}
+        target={!p.projectId ? null : p.kind === 'release'
+          ? (p.lastReleaseId && p.lastEnvironmentId ? { org: p.org, projectId: p.projectId, releaseId: p.lastReleaseId, environmentId: p.lastEnvironmentId } : null)
+          : (p.lastBuildId ? { org: p.org, projectId: p.projectId, buildId: p.lastBuildId } : null)} /></div>
       case 'where': return <div className="flex items-center gap-2"><OrgChip org={p.org} /><span className="text-small">{p.projectName}</span></div>
       case 'fails': return <span className="tabular-nums">{p.failed} / {p.runs}</span>
       case 'runs': return <span className="tabular-nums">{p.runs}</span>

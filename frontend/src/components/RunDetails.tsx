@@ -7,12 +7,47 @@ import {
   AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, Circle, Copy, ExternalLink, GitBranch, Loader2,
   MinusCircle, ScrollText, Server, User, XCircle,
 } from 'lucide-react'
-import { api, type LogTail, type OrgRef, type RunDetails, type StepFocus, type TimelineNode } from '../lib/api'
+import { api, type LogTail, type OrgRef, type Run, type RunDetails, type RunKind, type StepFocus, type TimelineNode } from '../lib/api'
 import { branch, duration, timeAgo } from '../lib/format'
 import { Loading, OrgChip, ResultChip } from './Shared'
 import { ProjectAdmins } from './ProjectAdmins'
 
-export interface RunTarget { org: OrgRef; projectId: string; buildId: number }
+/** Build (buildId) o despliegue de release (releaseId + environmentId). */
+export interface RunTarget { org: OrgRef; projectId: string; buildId?: number; releaseId?: number; environmentId?: number }
+
+const isRelease = (t: RunTarget) => t.releaseId != null
+const targetKey = (t: RunTarget) => (isRelease(t) ? `r${t.releaseId}-${t.environmentId}` : `b${t.buildId}`)
+const detailsUrl = (t: RunTarget) => isRelease(t)
+  ? `/api/releases/${t.org.id}/${t.projectId}/${t.releaseId}/${t.environmentId}`
+  : `/api/runs/${t.org.id}/${t.projectId}/${t.buildId}`
+const logUrl = (t: RunTarget, ref: number | string, tail: number) => isRelease(t)
+  ? `${detailsUrl(t)}/logs?key=${encodeURIComponent(String(ref))}&tail=${tail}`
+  : `${detailsUrl(t)}/logs/${ref}?tail=${tail}`
+/** En builds se puede enlazar al log de una tarea concreta; en releases, al entorno. */
+const adoLogLink = (t: RunTarget, runUrl: string, stepId: string) => (isRelease(t) ? runUrl : `${runUrl}&view=logs&t=${stepId}`)
+
+/** Destino del panel de detalle para una ejecución de la lista (null si faltan datos). */
+export function targetOf(r: Pick<Run, 'org' | 'projectId' | 'id' | 'kind' | 'releaseId' | 'environmentId'>): RunTarget | null {
+  if (!r.projectId) return null
+  if (r.kind === 'release') return r.releaseId && r.environmentId ? { org: r.org, projectId: r.projectId, releaseId: r.releaseId, environmentId: r.environmentId } : null
+  return { org: r.org, projectId: r.projectId, buildId: r.id }
+}
+
+const KINDS: Record<RunKind, { label: string; cls: string; tip: string }> = {
+  yaml: { label: 'YAML', cls: 'bg-primary-50 text-primary-700 dark:text-primary-500', tip: 'Pipeline YAML (CI/CD)' },
+  classic: { label: 'Clásica', cls: 'bg-default-100 text-default-600', tip: 'Build clásica (editor visual)' },
+  release: { label: 'Release', cls: 'bg-secondary-50 text-secondary-700 dark:text-secondary-500', tip: 'Despliegue de una Release clásica a un entorno' },
+}
+
+/** Etiqueta del tipo de pipeline (YAML / Clásica / Release). */
+export function KindChip({ kind }: { kind?: RunKind }) {
+  const k = KINDS[kind ?? 'yaml']
+  return (
+    <Tooltip content={k.tip}>
+      <span className={`inline-flex h-5 shrink-0 items-center rounded-small px-1.5 text-[10px] font-semibold uppercase tracking-wide ${k.cls}`}>{k.label}</span>
+    </Tooltip>
+  )
+}
 
 const Ctx = createContext<(t: RunTarget) => void>(() => {})
 export const useOpenRun = () => useContext(Ctx)
@@ -24,7 +59,7 @@ export function RunDetailsProvider({ children }: { children: ReactNode }) {
     <Ctx.Provider value={setTarget}>
       {children}
       <Drawer isOpen={!!target} onClose={() => setTarget(null)} size="4xl" scrollBehavior="inside">
-        <DrawerContent>{target && <RunDetailsPanel key={`${target.org.id}-${target.buildId}`} target={target} />}</DrawerContent>
+        <DrawerContent>{target && <RunDetailsPanel key={`${target.org.id}-${targetKey(target)}`} target={target} />}</DrawerContent>
       </Drawer>
     </Ctx.Provider>
   )
@@ -53,8 +88,8 @@ export function RunLink({ target, label, url, className }: {
 
 function RunDetailsPanel({ target }: { target: RunTarget }) {
   const { data, isLoading, error } = useQuery({
-    queryKey: ['run-details', target.org.id, target.buildId],
-    queryFn: () => api.get<RunDetails>(`/api/runs/${target.org.id}/${target.projectId}/${target.buildId}`),
+    queryKey: ['run-details', target.org.id, targetKey(target)],
+    queryFn: () => api.get<RunDetails>(detailsUrl(target)),
     // En curso: se refresca cada 5 s; terminada: no cambia.
     refetchInterval: (q) => (q.state.data && q.state.data.run.status !== 'completed' ? 5000 : false),
   })
@@ -70,8 +105,10 @@ function RunDetailsPanel({ target }: { target: RunTarget }) {
     <>
       <DrawerHeader className="flex flex-col gap-2 pr-12">
         <div className="flex flex-wrap items-center gap-2">
+          <KindChip kind={run.kind} />
           <span className="text-large">{run.definitionName}</span>
-          <span className="font-normal text-default-400">#{run.buildNumber}</span>
+          {run.environmentName && <Chip size="sm" variant="flat" color="secondary">→ {run.environmentName}</Chip>}
+          <span className="font-normal text-default-400">{run.kind === 'release' ? run.buildNumber : `#${run.buildNumber}`}</span>
           <ResultChip status={run.status} result={running ? undefined : run.result} />
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-small font-normal text-default-500">
@@ -92,7 +129,7 @@ function RunDetailsPanel({ target }: { target: RunTarget }) {
             label={`${data.completedSteps} de ${data.totalSteps} pasos completados`} showValueLabel isStriped={running} />
         )}
 
-        {data.buildIssues.map((i, k) => <Alert key={k} color={i.type === 'error' ? 'danger' : 'warning'} title={i.message} />)}
+        {data.buildIssues.map((i, k) => <Alert key={k} color={i.type === 'error' ? 'danger' : i.type === 'info' ? 'primary' : 'warning'} title={i.message} />)}
 
         {data.current.length > 0 && (
           <section className="flex flex-col gap-3">
@@ -100,7 +137,7 @@ function RunDetailsPanel({ target }: { target: RunTarget }) {
             {data.current.map((f) => <FocusCard key={f.step.id} focus={f} target={target} runUrl={run.url} tone="primary" live />)}
           </section>
         )}
-        {running && data.current.length === 0 && data.totalSteps === 0 && (
+        {running && run.status !== 'waitingApproval' && data.current.length === 0 && data.totalSteps === 0 && (
           <Alert color="default" title="Esperando agente" description="La ejecución está en cola; todavía no hay pasos." />
         )}
 
@@ -167,9 +204,9 @@ function FocusCard({ focus, target, runUrl, tone, live }: {
 
         {focus.logNote && <div className="text-tiny text-default-500">{focus.logNote}</div>}
         {focus.log
-          ? <LogViewer target={target} initial={focus.log} live={live} />
-          : step.logId != null && !focus.logNote && <LogViewer target={target} logId={step.logId} />}
-        <a href={`${runUrl}&view=logs&t=${step.id}`} target="_blank" rel="noreferrer"
+          ? <LogViewer target={target} logRef={step.logKey ?? focus.log.logId} initial={focus.log} live={live} />
+          : (step.logKey ?? step.logId) != null && !focus.logNote && <LogViewer target={target} logRef={(step.logKey ?? step.logId)!} />}
+        <a href={adoLogLink(target, runUrl, step.id)} target="_blank" rel="noreferrer"
           className="flex items-center gap-1 self-end text-tiny text-default-500 hover:text-primary">
           Ver log completo en Azure DevOps <ExternalLink size={11} />
         </a>
@@ -189,7 +226,8 @@ function TreeNode({ node, target, runUrl, depth }: { node: TimelineNode; target:
   const hasChildren = node.children.length > 0
   const isTask = node.type === 'Task'
   const skipped = node.result === 'skipped' || (node.state === 'pending' && !node.startTime)
-  const canLog = isTask && node.logId != null
+  const logRef = node.logKey ?? node.logId
+  const canLog = isTask && logRef != null
 
   return (
     <div style={{ marginLeft: depth * 16 }}>
@@ -211,8 +249,8 @@ function TreeNode({ node, target, runUrl, depth }: { node: TimelineNode; target:
           {node.issues.filter((i) => i.type === 'error').slice(0, 3).map((i, k) => (
             <div key={k} className="whitespace-pre-wrap break-words font-mono text-tiny text-danger">{i.message}</div>
           ))}
-          <LogViewer target={target} logId={node.logId!} />
-          <a href={`${runUrl}&view=logs&t=${node.id}`} target="_blank" rel="noreferrer"
+          <LogViewer target={target} logRef={logRef!} />
+          <a href={adoLogLink(target, runUrl, node.id)} target="_blank" rel="noreferrer"
             className="flex items-center gap-1 self-end text-tiny text-default-500 hover:text-primary">
             Log completo <ExternalLink size={11} />
           </a>
@@ -283,15 +321,15 @@ const KIND_CLASS: Record<Line['kind'], string> = {
  * Muestra sólo el final del log (80 líneas por defecto) con resaltado de errores; se puede ampliar
  * por pasos o filtrar a errores/avisos. Para el log completo se enlaza a Azure DevOps.
  */
-function LogViewer({ target, logId, initial, live }: { target: RunTarget; logId?: number; initial?: LogTail; live?: boolean }) {
-  const id = initial?.logId ?? logId!
+function LogViewer({ target, logRef, initial, live }: { target: RunTarget; logRef: number | string; initial?: LogTail; live?: boolean }) {
+  const id = logRef
   const [step, setStep] = useState(0)
   const [onlyIssues, setOnlyIssues] = useState(false)
   const tail = STEPS[step]
   const needFetch = !initial || step > 0
   const { data, isFetching, error } = useQuery({
-    queryKey: ['run-log', target.org.id, target.buildId, id, tail],
-    queryFn: () => api.get<LogTail>(`/api/runs/${target.org.id}/${target.projectId}/${target.buildId}/logs/${id}?tail=${tail}`),
+    queryKey: ['run-log', target.org.id, targetKey(target), id, tail],
+    queryFn: () => api.get<LogTail>(logUrl(target, id, tail)),
     enabled: needFetch,
     staleTime: live ? 0 : 10 * 60_000,
   })

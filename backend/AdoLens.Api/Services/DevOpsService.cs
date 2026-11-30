@@ -112,6 +112,294 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
             .OrderBy(r => r.IsDisabled).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList());
     }
 
+    // ---------------------------------------------------------------- pipelines de un proyecto
+
+    public async Task<ProjectPipelinesDto?> GetProjectPipelinesAsync(Guid userId, Guid orgId, string projectId, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        return await Cached($"pipelines:{K(o.Ref.Id)}:{projectId}", TimeSpan.FromSeconds(60), async () =>
+        {
+            var defsT = client.BuildDefinitionsAsync(o.Ref.Name, projectId, o.Pat, ct);
+            var yamlT = client.YamlDefinitionsAsync(o.Ref.Name, projectId, o.Pat, ct);
+            var relDefsT = client.ReleaseDefinitionsAsync(o.Ref.Name, projectId, o.Pat, ct);
+            var relsT = client.RecentReleasesAsync(o.Ref.Name, projectId, o.Pat, ct);
+
+            List<BuildPipelineDto> builds = []; string? buildError = null;
+            try
+            {
+                var yaml = (await yamlT).ToDictionary(d => d.Int("id"));
+                builds = (await defsT).Select(d =>
+                {
+                    var id = d.Int("id");
+                    var isYaml = yaml.TryGetValue(id, out var full);
+                    var last = d.Prop("latestBuild") ?? d.Prop("latestCompletedBuild");
+                    var run = last is { } b ? new PipelineRunSummaryDto(b.Int("id"), b.Str("buildNumber"), b.Str("status") ?? "",
+                        b.Str("result"), b.Date("startTime"), b.Date("finishTime"), b.Str("sourceBranch")?.Replace("refs/heads/", ""),
+                        b.Str("requestedFor", "displayName"), b.Str("_links", "web", "href")) : null;
+                    return new BuildPipelineDto(id, d.Str("name") ?? "", Folder(d.Str("path")), isYaml ? "yaml" : "classic",
+                        isYaml ? full.Str("process", "yamlFilename") : null,
+                        isYaml ? full.Str("repository", "name") : null,
+                        d.Str("queueStatus"), run, d.Str("_links", "web", "href"));
+                }).OrderBy(b => b.Folder ?? "").ThenBy(b => b.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch (DevOpsException ex) { buildError = ex.Message; }
+
+            List<ReleasePipelineDto> releases = []; string? releaseError = null;
+            try
+            {
+                var defs = await relDefsT;
+                var recent = await relsT;
+                releases = defs.Select(d =>
+                {
+                    var id = d.Int("id");
+                    var ofDef = recent.Where(r => r.Int("releaseDefinition", "id") == id).ToList();
+                    var envs = d.Prop("environments") is { ValueKind: JsonValueKind.Array } ea
+                        ? ea.EnumerateArray().OrderBy(e => e.Int("rank")).Select(e =>
+                        {
+                            var name = e.Str("name") ?? "";
+                            // La release más reciente que llegó a ejecutarse en este entorno.
+                            foreach (var r in ofDef)
+                                if (r.Prop("environments") is { ValueKind: JsonValueKind.Array } re)
+                                    foreach (var env in re.EnumerateArray())
+                                        if ((env.Int("definitionEnvironmentId") == e.Int("id") || env.Str("name") == name)
+                                            && env.Str("status") is { } st && st is not ("notStarted" or "undefined"))
+                                            return new ReleaseEnvStatusDto(env.Int("id"), name, st, r.Int("id"), r.Str("name"),
+                                                env.Date("modifiedOn") ?? r.Date("createdOn"), r.Str("_links", "web", "href"));
+                            return new ReleaseEnvStatusDto(0, name, "notStarted", null, null, null, null);
+                        }).ToList()
+                        : new List<ReleaseEnvStatusDto>();
+                    var lastRel = ofDef.FirstOrDefault();
+                    // Artefactos: de dónde sale lo que se despliega (pipeline de build, repo Git, feed, contenedor…).
+                    var artifacts = d.Prop("artifacts") is { ValueKind: JsonValueKind.Array } aa
+                        ? aa.EnumerateArray().Select(a =>
+                        {
+                            var type = a.Str("type") ?? "";
+                            var isBuild = type.Equals("Build", StringComparison.OrdinalIgnoreCase);
+                            int? srcId = isBuild && int.TryParse(a.Str("definitionReference", "definition", "id"), out var n) ? n : null;
+                            return new ReleaseArtifactDto(a.Str("alias") ?? "", type, a.Bool("isPrimary"), srcId,
+                                a.Str("definitionReference", "definition", "name"),
+                                a.Str("definitionReference", "project", "id"), a.Str("definitionReference", "project", "name"),
+                                a.Str("definitionReference", "defaultVersionBranch", "name") ?? a.Str("definitionReference", "branches", "name"));
+                        }).ToList()
+                        : new List<ReleaseArtifactDto>();
+                    return new ReleasePipelineDto(id, d.Str("name") ?? "", Folder(d.Str("path")), d.Str("_links", "web", "href"),
+                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Int("id"),
+                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Str("name"),
+                        lastRel.ValueKind == JsonValueKind.Undefined ? null : lastRel.Date("createdOn"), envs, artifacts);
+                }).OrderBy(r => r.Folder ?? "").ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch (DevOpsException ex)
+            {
+                releaseError = $"No se pudieron leer las releases (¿falta el permiso Release (Read)?): {ex.Message}";
+            }
+            return new ProjectPipelinesDto(builds, releases, buildError, releaseError);
+        });
+
+        static string? Folder(string? path) => path is null or "\\" or "\\\\" ? null : path.Trim('\\');
+    }
+
+    // ---------------------------------------------------------------- topología
+
+    /// <summary>
+    /// Tecnologías de cada repositorio. Reutiliza el índice de rutas de "Buscar ficheros" y sólo lee unos pocos
+    /// ficheros clave por repo; su contenido se cachea por objectId (inmutable), así que tras un cambio sólo se
+    /// vuelve a leer lo que ha cambiado.
+    /// </summary>
+    public async Task<Aggregated<RepoTopologyDto>> GetTopologyAsync(Guid userId, Guid? orgId, bool refresh, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        if (refresh)
+            foreach (var o in orgs) { cache.Remove($"repoindex:{K(o.Ref.Id)}"); cache.Remove($"topology:{K(o.Ref.Id)}"); }
+
+        return await ForEachOrgAsync<RepoTopologyDto>(orgs, o => Cached($"topology:{K(o.Ref.Id)}", TimeSpan.FromMinutes(30), async () =>
+        {
+            var index = await RepoIndexOfAsync(o, ct);
+            var list = await ParallelSelect<RepoIndex, RepoTopologyDto>(index, MaxParallelPerOrg, async r =>
+            {
+                RepoTopologyDto Make(List<TechDto> techs, string? error) => new(o.Ref, r.ProjectId, r.ProjectName, r.Id, r.Name,
+                    r.Branch, r.WebUrl, r.Size, r.Files.Length, techs, error, r.Skipped);
+                if (r.Skipped || r.Error is not null) return [Make([], r.Error)];
+
+                async Task<string?> Read(string path)
+                {
+                    if (r.Blobs is null || !r.Blobs.TryGetValue(path, out var oid)) return null;
+                    try
+                    {
+                        return await Cached($"blob:{o.Ref.Id}:{oid}", TimeSpan.FromHours(12),
+                            () => client.RepoFileAsync(o.Ref.Name, r.Id, path, o.Pat, ct));
+                    }
+                    catch (DevOpsException) { return null; }
+                }
+                try { return [Make(await TechDetector.DetectAsync(r.Files, Read), null)]; }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    log.LogWarning(ex, "Error detectando tecnologías en {Repo}", r.Name);
+                    return [Make([], "No se pudo analizar el repositorio.")];
+                }
+            }, ct);
+            return (IEnumerable<RepoTopologyDto>)list
+                .OrderBy(x => x.ProjectName, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.RepoName, StringComparer.OrdinalIgnoreCase).ToList();
+        }));
+    }
+
+    // ---------------------------------------------------------------- service connections
+
+    public async Task<Aggregated<ProjectConnectionsDto>> GetServiceConnectionsAsync(Guid userId, Guid? orgId, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        return await ForEachOrgAsync<ProjectConnectionsDto>(orgs, o => Cached($"svcconn:{K(o.Ref.Id)}", TimeSpan.FromMinutes(5),
+            async () =>
+            {
+                var projects = await ProjectsOfAsync(o, ct);
+                var list = await ParallelSelect<ProjectDto, ProjectConnectionsDto>(projects, MaxParallelPerOrg, async p =>
+                {
+                    // Un proyecto sin permiso no debe tumbar al resto: el error se queda en su fila.
+                    try
+                    {
+                        var eps = (await client.ServiceEndpointsAsync(o.Ref.Name, p.Name, o.Pat, ct))
+                            .Select(e => MapEndpoint(o.Ref, p, e))
+                            .OrderBy(e => e.Type).ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToList();
+                        return [new ProjectConnectionsDto(o.Ref, p.Id, p.Name, p.Url, eps, null)];
+                    }
+                    catch (DevOpsException ex) { return [new ProjectConnectionsDto(o.Ref, p.Id, p.Name, p.Url, [], ex.Message)]; }
+                }, ct);
+                return (IEnumerable<ProjectConnectionsDto>)list.OrderBy(x => x.ProjectName, StringComparer.OrdinalIgnoreCase).ToList();
+            }));
+    }
+
+    private static ServiceConnectionDto MapEndpoint(OrgRef org, ProjectDto p, JsonElement e)
+    {
+        var data = e.Prop("data");
+        // Destino legible según el tipo: suscripción de Azure, o la URL del servicio.
+        var target = data is { } d
+            ? d.Str("subscriptionName") is { } sub ? $"{sub}{(d.Str("scopeLevel") is "ManagementGroup" ? " (MG)" : "")}"
+              : d.Str("managementGroupName") ?? d.Str("registry") ?? d.Str("workspaceName")
+            : null;
+        var refs = e.Prop("serviceEndpointProjectReferences") is { ValueKind: JsonValueKind.Array } a
+            ? a.EnumerateArray().Select(r => r.Str("projectReference", "name")).Where(n => n is not null && n != p.Name)
+                .Select(n => n!).Distinct().ToList()
+            : new List<string>();
+        var id = e.Str("id") ?? "";
+        return new ServiceConnectionDto(id, e.Str("name") ?? "", e.Str("type") ?? "", e.Str("url"), e.Str("description"),
+            e.Str("authorization", "scheme"), e.Prop("isReady") is null || e.Bool("isReady"), e.Bool("isShared") || refs.Count > 0,
+            e.Str("owner"), e.Str("createdBy", "displayName"), target, refs,
+            $"{AzureDevOpsClient.Core(org.Name)}/{Uri.EscapeDataString(p.Name)}/_settings/adminservices?resourceId={id}");
+    }
+
+    // ---------------------------------------------------------------- búsqueda de ficheros
+
+    /// <summary>Blobs: objectId de los ficheros clave (TechDetector.IsKeyFile) para leer su contenido con caché inmutable.</summary>
+    private record RepoIndex(string Id, string Name, string? ProjectId, string ProjectName, string? Branch, string? WebUrl,
+        string[] Files, string? Error, bool Skipped, long Size = 0, Dictionary<string, string>? Blobs = null);
+    private record OrgSearch(List<FileMatchDto> Matches, int Scanned, int Skipped, List<string> RepoErrors);
+
+    private const int MaxFilesPerRepo = 50_000;
+    private const int MaxMatches = 2_000;
+    private const int MaxContentFiles = 300;
+    private const int MaxContentChars = 20_000;
+
+    /// <summary>
+    /// Índice de rutas (sólo ficheros, rama por defecto) de todos los repos de una organización.
+    /// Es la parte costosa: una llamada por repositorio. Se cachea 30 min y luego cualquier patrón se resuelve en memoria.
+    /// </summary>
+    private Task<List<RepoIndex>> RepoIndexOfAsync(OrgCtx o, CancellationToken ct)
+        => Cached($"repoindex:{K(o.Ref.Id)}", TimeSpan.FromMinutes(30), async () =>
+        {
+            var repos = await client.OrgRepositoriesAsync(o.Ref.Name, o.Pat, ct);
+            return await ParallelSelect<JsonElement, RepoIndex>(repos, MaxParallelPerOrg, async r =>
+            {
+                var id = r.Str("id") ?? "";
+                var branch = r.Str("defaultBranch")?.Replace("refs/heads/", "");
+                RepoIndex Make(string[] files, string? error, bool skipped, Dictionary<string, string>? blobs = null) => new(id, r.Str("name") ?? "",
+                    r.Str("project", "id"), r.Str("project", "name") ?? "", branch, r.Str("webUrl"), files, error, skipped,
+                    r.Long("size"), blobs);
+
+                if (r.Bool("isDisabled") || branch is null) return [Make([], null, true)];
+                try
+                {
+                    var items = (await client.RepoTreeAsync(o.Ref.Name, id, o.Pat, ct))
+                        .Where(i => !i.Bool("isFolder") && i.Str("gitObjectType") != "tree" && i.Str("path") is not null)
+                        .Take(MaxFilesPerRepo).ToList();
+                    var blobs = items.Where(i => TechDetector.IsKeyFile(i.Str("path")!) && i.Str("objectId") is not null)
+                        .Take(500).ToDictionary(i => i.Str("path")!, i => i.Str("objectId")!);
+                    return [Make(items.Select(i => i.Str("path")!).ToArray(), null, false, blobs)];
+                }
+                catch (DevOpsException ex) { return [Make([], ex.Message, false)]; }
+            }, ct);
+        });
+
+    /// <summary>
+    /// Convierte patrones tipo glob separados por comas en regex. Sin "/" se compara con el nombre del fichero;
+    /// con "/" con la ruta completa. Admite *, ** y ?.
+    /// </summary>
+    private static List<(System.Text.RegularExpressions.Regex Re, bool FullPath)> ParsePatterns(string pattern)
+        => pattern.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Take(10)
+            .Select(p =>
+            {
+                var full = p.Contains('/');
+                var body = System.Text.RegularExpressions.Regex.Escape(full ? "/" + p.TrimStart('/') : p)
+                    .Replace(@"\*\*/", "(?:.*/)?").Replace(@"\*\*", ".*").Replace(@"\*", "[^/]*").Replace(@"\?", "[^/]");
+                return (new System.Text.RegularExpressions.Regex($"^{body}$",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                    TimeSpan.FromMilliseconds(200)), full);
+            }).ToList();
+
+    public async Task<FileSearchDto> SearchFilesAsync(Guid userId, Guid? orgId, string pattern, bool includeContent,
+        bool refresh, CancellationToken ct)
+    {
+        var patterns = ParsePatterns(pattern);
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        if (refresh) foreach (var o in orgs) cache.Remove($"repoindex:{K(o.Ref.Id)}");
+
+        var agg = await ForEachOrgAsync<OrgSearch>(orgs, async o =>
+        {
+            var index = await RepoIndexOfAsync(o, ct);
+            var matches = new List<FileMatchDto>();
+            foreach (var r in index.Where(r => !r.Skipped && r.Error is null))
+                foreach (var path in r.Files)
+                {
+                    var name = path[(path.LastIndexOf('/') + 1)..];
+                    if (!patterns.Any(p => p.Re.IsMatch(p.FullPath ? path : name))) continue;
+                    var web = r.WebUrl is null ? null
+                        : $"{r.WebUrl}?path={Uri.EscapeDataString(path)}&version=GB{Uri.EscapeDataString(r.Branch ?? "")}";
+                    matches.Add(new FileMatchDto(o.Ref, r.ProjectId, r.ProjectName, r.Id, r.Name, r.Branch, path, web,
+                        null, false, null));
+                    if (matches.Count > MaxMatches) break;
+                }
+            return [new OrgSearch(matches, index.Count(r => !r.Skipped), index.Count(r => r.Skipped),
+                index.Where(r => r.Error is not null).Select(r => $"{o.Ref.Label} / {r.ProjectName} / {r.Name}: {r.Error}").ToList())];
+        });
+
+        var all = agg.Items.SelectMany(x => x.Matches)
+            .OrderBy(m => m.Org.Label).ThenBy(m => m.ProjectName).ThenBy(m => m.RepoName).ThenBy(m => m.Path).ToList();
+        var truncated = all.Count > MaxMatches;
+        if (truncated) all = all.Take(MaxMatches).ToList();
+
+        // Contenido sólo para conjuntos pequeños (p. ej. todos los metadatos.json), cacheado por fichero.
+        var contentSkipped = includeContent && all.Count > MaxContentFiles;
+        if (includeContent && !contentSkipped && all.Count > 0)
+        {
+            var pats = orgs.ToDictionary(o => o.Ref.Id, o => o);
+            all = (await ParallelSelect<FileMatchDto, FileMatchDto>(all, MaxParallelPerOrg, async m =>
+            {
+                var o = pats[m.Org.Id];
+                try
+                {
+                    var text = await Cached($"file:{K(o.Ref.Id)}:{m.RepoId}:{m.Path}", TimeSpan.FromMinutes(30),
+                        () => client.RepoFileAsync(o.Ref.Name, m.RepoId, m.Path, o.Pat, ct));
+                    var cut = text.Length > MaxContentChars;
+                    return [m with { Content = cut ? text[..MaxContentChars] : text, ContentTruncated = cut }];
+                }
+                catch (DevOpsException ex) { return [m with { ContentError = ex.Message }]; }
+            }, ct)).OrderBy(m => m.Org.Label).ThenBy(m => m.ProjectName).ThenBy(m => m.RepoName).ThenBy(m => m.Path).ToList();
+        }
+
+        return new FileSearchDto(all, agg.Errors, agg.Items.Sum(x => x.Scanned), agg.Items.Sum(x => x.Skipped),
+            agg.Items.SelectMany(x => x.RepoErrors).Take(50).ToList(), truncated, contentSkipped);
+    }
+
     // ---------------------------------------------------------------- agentes
 
     private Task<List<AgentPoolDto>> PoolsOfAsync(OrgCtx o, CancellationToken ct)
@@ -165,27 +453,98 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
 
     // ---------------------------------------------------------------- ejecuciones
 
-    private static RunDto MapRun(OrgRef org, JsonElement b) => new(
+    private static RunDto MapRun(OrgRef org, JsonElement b, HashSet<int>? yamlIds = null) => new(
         org, b.Str("project", "id"), b.Str("project", "name") ?? "", b.Int("id"), b.Str("buildNumber") ?? "",
         b.Int("definition", "id"), b.Str("definition", "name") ?? "",
         b.Str("status") ?? "", b.Str("result"), b.Date("queueTime"), b.Date("startTime"), b.Date("finishTime"),
         b.Str("sourceBranch"), b.Str("requestedFor", "displayName"), b.Str("reason"),
-        b.Str("_links", "web", "href") ?? "");
+        b.Str("_links", "web", "href") ?? "",
+        yamlIds is null || yamlIds.Contains(b.Int("definition", "id")) ? "yaml" : "classic");
+
+    /// <summary>Tipo de cada definición de build (YAML o clásica), cacheado 30 min por proyecto.</summary>
+    private async Task<HashSet<int>?> YamlIdsAsync(OrgCtx o, string project, CancellationToken ct)
+    {
+        try
+        {
+            return await Cached($"yamlids:{K(o.Ref.Id)}:{project}", TimeSpan.FromMinutes(30),
+                () => client.YamlDefinitionIdsAsync(o.Ref.Name, project, o.Pat, ct));
+        }
+        catch (DevOpsException) { return null; }
+    }
+
+    /// <summary>Estado/resultado de un despliegue de release a partir de deploymentStatus + operationStatus.</summary>
+    private static (string Status, string? Result) DeployState(string? ds, string? os) => ds switch
+    {
+        "succeeded" => ("completed", "succeeded"),
+        "partiallySucceeded" => ("completed", "partiallySucceeded"),
+        "failed" => ("completed", "failed"),
+        _ => os switch
+        {
+            "gateFailed" => ("completed", "failed"),
+            "canceled" or "phaseCanceled" or "rejected" => ("completed", "canceled"),
+            "pending" or "manualInterventionPending" or "evaluatingGates" or "deferred" or "scheduled" => ("waitingApproval", null),
+            "queued" or "queuedForAgent" or "queuedForPipeline" or "undefined" or null => ("notStarted", null),
+            _ => ("inProgress", null),
+        },
+    };
+
+    private static RunDto MapDeployment(OrgRef org, JsonElement d)
+    {
+        var (status, result) = DeployState(d.Str("deploymentStatus"), d.Str("operationStatus"));
+        var env = d.Str("releaseEnvironment", "name");
+        return new RunDto(org, d.Str("projectReference", "id"), d.Str("projectReference", "name") ?? "", d.Int("id"),
+            d.Str("release", "name") ?? "", d.Int("releaseDefinition", "id"), d.Str("releaseDefinition", "name") ?? "",
+            status, result, d.Date("queuedOn"), d.Date("startedOn"), status == "completed" ? d.Date("completedOn") : null,
+            null, d.Str("requestedFor", "displayName"), d.Str("reason"),
+            d.Str("release", "_links", "web", "href") ?? "", "release", d.Int("release", "id"), d.Int("releaseEnvironment", "id"), env);
+    }
+
+    /// <summary>Despliegues de releases de un proyecto; los errores (p. ej. sin permiso Release) se anotan aparte.</summary>
+    private async Task<IEnumerable<RunDto>> DeploymentsOfAsync(OrgCtx o, ProjectDto p, int top, DateTime? since,
+        ConcurrentDictionary<Guid, string> errors, CancellationToken ct)
+    {
+        try
+        {
+            var list = await client.DeploymentsAsync(o.Ref.Name, p.Name, o.Pat, ct, top, since);
+            return list.Select(d => MapDeployment(o.Ref, d))
+                .Select(r => string.IsNullOrEmpty(r.ProjectName) ? r with { ProjectId = p.Id, ProjectName = p.Name } : r).ToList();
+        }
+        catch (DevOpsException ex)
+        {
+            errors.TryAdd(o.Ref.Id, $"No se pudieron leer las releases (¿falta el permiso Release (Read) en el PAT?): {ex.Message}");
+            return [];
+        }
+    }
+
+    private static Aggregated<RunDto> WithReleaseErrors(Aggregated<RunDto> agg, List<OrgCtx> orgs, ConcurrentDictionary<Guid, string> errs)
+        => errs.IsEmpty ? agg : agg with
+        {
+            Errors = agg.Errors.Concat(errs.Select(e => new OrgError(orgs.First(o => o.Ref.Id == e.Key).Ref, e.Value)))
+                .OrderBy(e => e.Org.Name).ToList()
+        };
 
     public async Task<Aggregated<RunDto>> GetRunsAsync(Guid userId, Guid? orgId, int perProject, CancellationToken ct)
     {
         perProject = Math.Clamp(perProject, 5, 100);
         var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        var relErrors = new ConcurrentDictionary<Guid, string>();
         var agg = await ForEachOrgAsync(orgs, o => Cached($"runs:{K(o.Ref.Id)}:{perProject}", TimeSpan.FromSeconds(20),
             async () =>
             {
                 var projects = await ProjectsOfAsync(o, ct);
                 var runs = await ParallelSelect(projects, MaxParallelPerOrg, async p =>
-                    (await client.BuildsAsync(o.Ref.Name, p.Name, o.Pat, ct, top: perProject))
-                    .Select(b => MapRun(o.Ref, b)), ct);
+                {
+                    var yaml = YamlIdsAsync(o, p.Name, ct);
+                    var deps = DeploymentsOfAsync(o, p, perProject, null, relErrors, ct);
+                    var raw = await client.BuildsAsync(o.Ref.Name, p.Name, o.Pat, ct, top: perProject);
+                    var yamlIds = await yaml;
+                    var builds = raw.Select(b => MapRun(o.Ref, b, yamlIds)).ToList();
+                    return builds.Concat(await deps);
+                }, ct);
                 return (IEnumerable<RunDto>)runs;
             }));
-        return agg with { Items = agg.Items.OrderByDescending(r => r.QueueTime).Take(1000).ToList() };
+        agg = WithReleaseErrors(agg, orgs, relErrors);
+        return agg with { Items = agg.Items.OrderByDescending(r => r.QueueTime ?? r.StartTime).Take(1500).ToList() };
     }
 
     // ---------------------------------------------------------------- detalle de ejecución
@@ -297,6 +656,175 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
         return await TailAsync(o, projectId, buildId, logId, tail, lines, ct);
     }
 
+    // ---------------------------------------------------------------- detalle de un despliegue de release
+
+    private record ReleaseView(RunDto Run, List<TimelineNodeDto> Roots, List<TimelineNodeDto> Nodes,
+        Dictionary<string, string> LogUrls, List<IssueDto> Issues);
+
+    private static (string State, string? Result) ReleaseStepState(string? s) => s?.ToLowerInvariant() switch
+    {
+        "inprogress" or "cancelling" => ("inProgress", null),
+        "success" or "succeeded" => ("completed", "succeeded"),
+        "failure" or "failed" => ("completed", "failed"),
+        "partiallysucceeded" => ("completed", "partiallySucceeded"),
+        "canceled" => ("completed", "canceled"),
+        "skipped" => ("completed", "skipped"),
+        _ => ("pending", null),
+    };
+
+    private static List<IssueDto> ReleaseIssues(JsonElement e)
+        => e.Prop("issues") is { ValueKind: JsonValueKind.Array } a
+            ? a.EnumerateArray().Select(i => new IssueDto((i.Str("issueType") ?? "error").ToLowerInvariant(), i.Str("message") ?? ""))
+                .Where(i => i.Message.Length > 0).Take(20).ToList()
+            : [];
+
+    /// <summary>Convierte el entorno de una release en el mismo modelo que el timeline de un build (fase → job → tarea).</summary>
+    private static ReleaseView? ReadRelease(OrgRef org, JsonElement release, int environmentId)
+    {
+        if (release.Prop("environments") is not { ValueKind: JsonValueKind.Array } envs) return null;
+        var envOpt = envs.EnumerateArray().Where(e => e.Int("id") == environmentId).Select(e => (JsonElement?)e).FirstOrDefault();
+        if (envOpt is not { } env) return null;
+
+        var step = env.Prop("deploySteps") is { ValueKind: JsonValueKind.Array } ds
+            ? ds.EnumerateArray().OrderByDescending(d => d.Int("attempt")).Select(d => (JsonElement?)d).FirstOrDefault()
+            : null;
+        var (status, result) = step is { } st ? DeployState(st.Str("status"), st.Str("operationStatus")) : ("notStarted", null);
+
+        var nodes = new List<TimelineNodeDto>();
+        var logUrls = new Dictionary<string, string>();
+        var roots = new List<TimelineNodeDto>();
+        DateTime? first = null, last = null;
+        if (step?.Prop("releaseDeployPhases") is { ValueKind: JsonValueKind.Array } phases)
+            foreach (var ph in phases.EnumerateArray().OrderBy(p => p.Int("rank")))
+            {
+                var pid = $"p{ph.Int("id")}";
+                var jobs = new List<TimelineNodeDto>();
+                var jobIndex = 0;
+                if (ph.Prop("deploymentJobs") is { ValueKind: JsonValueKind.Array } dj)
+                    foreach (var j in dj.EnumerateArray())
+                    {
+                        var jid = $"{pid}-j{jobIndex++}";
+                        var tasks = new List<TimelineNodeDto>();
+                        if (j.Prop("tasks") is { ValueKind: JsonValueKind.Array } ts)
+                            foreach (var t in ts.EnumerateArray().OrderBy(t => t.Int("rank")))
+                            {
+                                var tid = $"{jid}-t{t.Int("id")}";
+                                var (tsState, tsResult) = ReleaseStepState(t.Str("status"));
+                                var url = t.Str("logUrl");
+                                if (!string.IsNullOrEmpty(url)) logUrls[tid] = url;
+                                var issues = ReleaseIssues(t);
+                                var node = new TimelineNodeDto(tid, "Task", t.Str("name") ?? "", tsState, tsResult,
+                                    t.Date("startTime"), t.Date("finishTime"), null,
+                                    issues.Count(i => i.Type == "error"), issues.Count(i => i.Type == "warning"),
+                                    t.Str("agentName"), issues, [], string.IsNullOrEmpty(url) ? null : tid);
+                                tasks.Add(node); nodes.Add(node);
+                                if (node.StartTime is { } s0 && (first is null || s0 < first)) first = s0;
+                                if (node.FinishTime is { } f0 && (last is null || f0 > last)) last = f0;
+                            }
+                        var job = j.Prop("job") ?? j;
+                        var (jState, jResult) = ReleaseStepState(job.Str("status"));
+                        var jIssues = ReleaseIssues(job);
+                        var jobNode = new TimelineNodeDto(jid, "Job", job.Str("name") ?? "Agent job", jState, jResult,
+                            job.Date("startTime"), job.Date("finishTime"), null, jIssues.Count(i => i.Type == "error"),
+                            jIssues.Count(i => i.Type == "warning"), job.Str("agentName"), jIssues, tasks);
+                        jobs.Add(jobNode); nodes.Add(jobNode);
+                    }
+                var (pState, pResult) = ReleaseStepState(ph.Str("status"));
+                var phaseNode = new TimelineNodeDto(pid, "Stage", ph.Str("name") ?? "Fase", pState, pResult,
+                    ph.Date("startedOn") ?? jobs.Select(j => j.StartTime).Min(), jobs.Select(j => j.FinishTime).Max(), null, 0, 0,
+                    null, [], jobs);
+                roots.Add(phaseNode); nodes.Add(phaseNode);
+            }
+
+        // Aprobaciones pendientes: suelen ser el motivo de que un despliegue "no avance".
+        var issuesTop = new List<IssueDto>();
+        foreach (var kind in new[] { ("preDeployApprovals", "antes"), ("postDeployApprovals", "después") })
+            if (env.Prop(kind.Item1) is { ValueKind: JsonValueKind.Array } ap)
+            {
+                var pending = ap.EnumerateArray().Where(a => a.Str("status") == "pending" && !a.Bool("isAutomated"))
+                    .Select(a => a.Str("approver", "displayName")).Where(n => n is not null).Distinct().ToList();
+                if (pending.Count > 0)
+                    issuesTop.Add(new IssueDto("info", $"Pendiente de aprobación ({kind.Item2} del despliegue) por: {string.Join(", ", pending)}"));
+            }
+
+        var web = release.Str("_links", "web", "href") ?? "";
+        var run = new RunDto(org, release.Str("projectReference", "id"), release.Str("projectReference", "name") ?? "",
+            step?.Int("deploymentId") ?? 0, release.Str("name") ?? "", release.Int("releaseDefinition", "id"),
+            release.Str("releaseDefinition", "name") ?? "", status, result, step?.Date("queuedOn"), first,
+            status == "completed" ? last ?? step?.Date("lastModifiedOn") : null, null,
+            step?.Str("requestedFor", "displayName") ?? release.Str("createdBy", "displayName"), step?.Str("reason"),
+            web.Length > 0 ? $"{web}&environmentId={environmentId}" : web, "release", release.Int("id"), environmentId, env.Str("name"));
+        return new ReleaseView(run, roots, nodes, logUrls, issuesTop);
+    }
+
+    private Task<JsonElement> ReleaseRawAsync(OrgCtx o, string projectId, int releaseId, CancellationToken ct)
+        => Cached($"relraw:{K(o.Ref.Id)}:{releaseId}", TimeSpan.FromSeconds(4),
+            () => client.ReleaseAsync(o.Ref.Name, projectId, releaseId, o.Pat, ct));
+
+    public async Task<RunDetailsDto?> GetReleaseDetailsAsync(Guid userId, Guid orgId, string projectId, int releaseId,
+        int environmentId, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        var key = $"reldetail:{K(o.Ref.Id)}:{releaseId}:{environmentId}";
+        if (cache.TryGetValue(key, out RunDetailsDto? hit) && hit is not null) return hit;
+
+        var view = ReadRelease(o.Ref, await ReleaseRawAsync(o, projectId, releaseId, ct), environmentId);
+        if (view is null) return null;
+        var parentOf = new Dictionary<string, TimelineNodeDto>();
+        foreach (var n in view.Nodes) foreach (var c in n.Children) parentOf[c.Id] = n;
+        string PathOf(TimelineNodeDto n)
+        {
+            var parts = new List<string>();
+            for (var p = parentOf.GetValueOrDefault(n.Id); p is not null; p = parentOf.GetValueOrDefault(p.Id)) parts.Insert(0, p.Name);
+            return string.Join(" › ", parts);
+        }
+        async Task<(LogTailDto?, string?)> TailOf(TimelineNodeDto n)
+        {
+            if (n.LogKey is null || !view.LogUrls.TryGetValue(n.LogKey, out var url)) return (null, "El paso todavía no ha publicado log.");
+            try { return (await ReleaseTailAsync(o, url, DefaultTail, ct), null); }
+            catch (DevOpsException ex) { return (null, ex.Message); }
+        }
+
+        var tasks = view.Nodes.Where(n => n.Type == "Task").ToList();
+        var current = new List<StepFocusDto>();
+        foreach (var t in tasks.Where(t => t.State == "inProgress").Take(4))
+        {
+            var (tail, note) = await TailOf(t);
+            current.Add(new StepFocusDto(PathOf(t), t, tail, tail is null ? note : null));
+        }
+        var failed = tasks.Where(t => t.Result == "failed").ToList();
+        if (failed.Count == 0) failed = view.Nodes.Where(n => n.Type == "Job" && n.Result == "failed").ToList();
+        var failures = new List<StepFocusDto>();
+        foreach (var (f, i) in failed.Take(6).Select((f, i) => (f, i)))
+        {
+            var (tail, note) = i < 3 ? await TailOf(f) : (null, null);
+            failures.Add(new StepFocusDto(PathOf(f), f, tail, note));
+        }
+        var countable = tasks.Where(t => t.Result is not "skipped").ToList();
+        var dto = new RunDetailsDto(view.Run, view.Roots, countable.Count, countable.Count(t => t.State == "completed"),
+            current, failures, view.Issues);
+        cache.Set(key, dto, view.Run.Status == "completed" ? TimeSpan.FromMinutes(10) : TimeSpan.FromSeconds(5));
+        return dto;
+    }
+
+    public async Task<LogTailDto?> GetReleaseLogAsync(Guid userId, Guid orgId, string projectId, int releaseId,
+        int environmentId, string logKey, int tail, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        var view = ReadRelease(o.Ref, await ReleaseRawAsync(o, projectId, releaseId, ct), environmentId);
+        if (view is null || !view.LogUrls.TryGetValue(logKey, out var url)) return null;
+        return await ReleaseTailAsync(o, url, Math.Clamp(tail, 20, 2000), ct);
+    }
+
+    private async Task<LogTailDto> ReleaseTailAsync(OrgCtx o, string url, int tail, CancellationToken ct)
+    {
+        var all = SplitLines(await client.ReleaseLogAsync(o.Ref.Name, url, o.Pat, ct));
+        var start = Math.Max(1, all.Count - tail + 1);
+        return new LogTailDto(0, all.Count, start, all.Skip(start - 1).ToList());
+    }
+
     private async Task<LogTailDto> TailAsync(OrgCtx o, string projectId, int buildId, int logId, int tail, int lineCount,
         CancellationToken ct)
     {
@@ -389,15 +917,24 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
         var fetchSince = DateTime.UtcNow.Date.AddDays(-days);
 
         var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        var relErrors = new ConcurrentDictionary<Guid, string>();
         var agg = await ForEachOrgAsync(orgs, o => Cached($"analytics:{K(o.Ref.Id)}:{days}", TimeSpan.FromMinutes(2),
             async () =>
             {
                 var projects = await ProjectsOfAsync(o, ct);
                 var runs = await ParallelSelect(projects, MaxParallelPerOrg, async p =>
-                    (await client.BuildsAsync(o.Ref.Name, p.Name, o.Pat, ct, top: 2000, minTime: fetchSince,
-                        statusFilter: "completed")).Select(b => MapRun(o.Ref, b)), ct);
+                {
+                    var yaml = YamlIdsAsync(o, p.Name, ct);
+                    var deps = DeploymentsOfAsync(o, p, 2000, fetchSince, relErrors, ct);
+                    var raw = await client.BuildsAsync(o.Ref.Name, p.Name, o.Pat, ct, top: 2000, minTime: fetchSince,
+                        statusFilter: "completed");
+                    var yamlIds = await yaml;
+                    var builds = raw.Select(b => MapRun(o.Ref, b, yamlIds)).ToList();
+                    return builds.Concat((await deps).Where(d => d.Status == "completed"));
+                }, ct);
                 return (IEnumerable<RunDto>)runs;
             }));
+        agg = WithReleaseErrors(agg, orgs, relErrors);
 
         static DateTime? When(RunDto r) => r.FinishTime ?? r.StartTime ?? r.QueueTime;
         var runs = agg.Items.Where(r => When(r) is { } w && Local(w).Date >= sinceLocal).ToList();
@@ -435,13 +972,16 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
             if (IsFail(r)) heatFail[dow][t.Hour]++;
         }
 
-        var byPipeline = runs.GroupBy(r => (r.Org.Id, r.ProjectName, r.DefinitionId)).Select(g =>
+        // Releases: una "pipeline" por definición + entorno (DEV, PRE, PRO… se comportan distinto).
+        var byPipeline = runs.GroupBy(r => (r.Org.Id, r.ProjectName, r.Kind == "release", r.DefinitionId, r.EnvironmentName)).Select(g =>
         {
             var last = g.OrderByDescending(r => r.FinishTime).First();
             var t = g.Count(); var f = g.Count(IsFail);
-            return new PipelineStatDto(last.Org, last.ProjectId, last.ProjectName, last.DefinitionId, last.DefinitionName, t, f,
+            var name = last.Kind == "release" && last.EnvironmentName is not null ? $"{last.DefinitionName} › {last.EnvironmentName}" : last.DefinitionName;
+            return new PipelineStatDto(last.Org, last.ProjectId, last.ProjectName, last.DefinitionId, name, t, f,
                 t == 0 ? 0 : Math.Round(100.0 * f / t, 1), Avg(g.Select(Dur)), Avg(g.Select(Queue)),
-                last.Result, last.FinishTime, last.Url, last.RequestedFor, last.Id);
+                last.Result, last.FinishTime, last.Url, last.RequestedFor, last.Kind == "release" ? null : last.Id,
+                last.Kind, last.ReleaseId, last.EnvironmentId);
         }).ToList();
 
         var byProject = runs.GroupBy(r => (r.Org.Id, r.ProjectName)).Select(g =>
