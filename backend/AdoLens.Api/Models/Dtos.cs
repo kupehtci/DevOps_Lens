@@ -26,6 +26,12 @@ public record ProjectDto(OrgRef Org, string Id, string Name, string? Description
 public record RepositoryDto(string Id, string Name, string? DefaultBranch, long Size, bool IsDisabled, bool IsFork,
     string? WebUrl, string? RemoteUrl, string? SshUrl);
 
+// ---------- Búsqueda de ficheros ----------
+public record FileMatchDto(OrgRef Org, string? ProjectId, string ProjectName, string RepoId, string RepoName,
+    string? Branch, string Path, string? WebUrl, string? Content, bool ContentTruncated, string? ContentError);
+public record FileSearchDto(List<FileMatchDto> Items, List<OrgError> Errors, int ReposScanned, int ReposSkipped,
+    List<string> RepoErrors, bool Truncated, bool ContentSkipped);
+
 // ---------- Agentes ----------
 public record AgentPoolDto(OrgRef Org, int Id, string Name, bool IsHosted, List<AgentDto> Agents,
     List<JobRequestDto> Jobs);
@@ -38,14 +44,15 @@ public record JobRequestDto(long RequestId, string? PlanType, string? Definition
 // ---------- Ejecuciones ----------
 public record RunDto(OrgRef Org, string? ProjectId, string ProjectName, int Id, string BuildNumber, int DefinitionId,
     string DefinitionName, string Status, string? Result, DateTime? QueueTime, DateTime? StartTime,
-    DateTime? FinishTime, string? SourceBranch, string? RequestedFor, string? Reason, string Url);
+    DateTime? FinishTime, string? SourceBranch, string? RequestedFor, string? Reason, string Url,
+    string Kind = "build", int? ReleaseId = null, int? EnvironmentId = null, string? EnvironmentName = null);
 
 // ---------- Detalle de una ejecución (timeline + logs) ----------
 public record RunDetailsDto(RunDto Run, List<TimelineNodeDto> Stages, int TotalSteps, int CompletedSteps,
     List<StepFocusDto> Current, List<StepFocusDto> Failures, List<IssueDto> BuildIssues);
 public record TimelineNodeDto(string Id, string Type, string Name, string State, string? Result,
     DateTime? StartTime, DateTime? FinishTime, int? LogId, int ErrorCount, int WarningCount, string? WorkerName,
-    List<IssueDto> Issues, List<TimelineNodeDto> Children);
+    List<IssueDto> Issues, List<TimelineNodeDto> Children, string? LogKey = null);
 public record IssueDto(string Type, string Message);
 /// <summary>Paso destacado (en curso o fallido) con la cola de su log. Path = "Stage › Job".</summary>
 public record StepFocusDto(string Path, TimelineNodeDto Step, LogTailDto? Log, string? LogNote);
@@ -65,7 +72,8 @@ public record ProjectStatDto(OrgRef Org, string? ProjectId, string ProjectName, 
 public record DayStatDto(string Date, int Succeeded, int Failed, int Other, double AvgDurationMinutes, double AvgQueueMinutes);
 public record PipelineStatDto(OrgRef Org, string? ProjectId, string ProjectName, int DefinitionId, string DefinitionName,
     int Runs, int Failed, double FailureRate, double AvgDurationMinutes, double AvgQueueMinutes, string? LastResult,
-    DateTime? LastRun, string? LastUrl, string? LastRequestedFor, int? LastBuildId = null);
+    DateTime? LastRun, string? LastUrl, string? LastRequestedFor, int? LastBuildId = null,
+    string Kind = "build", int? LastReleaseId = null, int? LastEnvironmentId = null);
 
 // ---------- Administradores de proyecto ----------
 public record ProjectAdminDto(string DisplayName, string? Email, string? PrincipalName, string Kind, string? ViaGroup);

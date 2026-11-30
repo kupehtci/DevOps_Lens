@@ -58,7 +58,7 @@ export function ProjectAdmins({ org, projectId, projectName, notify }: {
       </Tooltip>
     )
   }
-  const admins = data ?? []
+  const admins = Array.isArray(data) ? data : []
   if (admins.length === 0) return <span className="text-tiny text-default-400">Sin administradores</span>
   const users = admins.filter((a) => a.kind === 'user')
   const withEmail = users.filter((a) => a.email)

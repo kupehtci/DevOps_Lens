@@ -46,8 +46,42 @@ public static class DevOpsEndpoints
             catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
         });
 
+        g.MapGet("/releases/{orgId:guid}/{projectId}/{releaseId:int}/{environmentId:int}", async (Guid orgId,
+            string projectId, int releaseId, int environmentId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var d = await s.GetReleaseDetailsAsync(p.UserId(), orgId, projectId, releaseId, environmentId, ct);
+                return d is null ? Results.NotFound() : Results.Ok(d);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
+        g.MapGet("/releases/{orgId:guid}/{projectId}/{releaseId:int}/{environmentId:int}/logs", async (Guid orgId,
+            string projectId, int releaseId, int environmentId, string key, int? tail, ClaimsPrincipal p, DevOpsService s,
+            CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _) || key.Length > 100) return Results.BadRequest();
+            try
+            {
+                var l = await s.GetReleaseLogAsync(p.UserId(), orgId, projectId, releaseId, environmentId, key, tail ?? 200, ct);
+                return l is null ? Results.NotFound() : Results.Ok(l);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
         g.MapGet("/analytics", (Guid? orgId, int? days, string? tz, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetAnalyticsAsync(p.UserId(), orgId, days ?? 7, tz, ct));
+
+        g.MapGet("/files/search", async (string? pattern, Guid? orgId, bool? content, bool? refresh, ClaimsPrincipal p,
+            DevOpsService s, CancellationToken ct) =>
+        {
+            pattern = pattern?.Trim();
+            if (string.IsNullOrEmpty(pattern) || pattern.Length > 200 || pattern.Trim('*', '?', '/', ',', ' ', '.').Length == 0)
+                return Results.Problem("Indica un nombre o patrón de fichero, p. ej. metadatos.json o *.csproj.", statusCode: 400);
+            return Results.Ok(await s.SearchFilesAsync(p.UserId(), orgId, pattern, content ?? false, refresh ?? false, ct));
+        });
 
         g.MapGet("/projects/{orgId:guid}/{projectId}/repos", async (Guid orgId, string projectId, ClaimsPrincipal p,
             DevOpsService s, CancellationToken ct) =>

@@ -29,6 +29,7 @@ public partial class AzureDevOpsClient(HttpClient http)
 
     public static string Core(string org) => $"https://dev.azure.com/{Esc(org)}";
     public static string Vssps(string org) => $"https://vssps.dev.azure.com/{Esc(org)}";
+    public static string Vsrm(string org) => $"https://vsrm.dev.azure.com/{Esc(org)}";
     public static string Vsaex(string org) => $"https://vsaex.dev.azure.com/{Esc(org)}";
 
     public Task<(JsonElement Body, HttpResponseHeaders Headers)> GetWithHeadersAsync(
@@ -156,6 +157,57 @@ public partial class AzureDevOpsClient(HttpClient http)
 
     public async Task<List<JsonElement>> RepositoriesAsync(string org, string project, string pat, CancellationToken ct)
         => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/git/repositories?api-version={ApiVersion}", pat, ct));
+
+    /// <summary>Todos los repositorios de la organización (incluye el proyecto de cada uno).</summary>
+    public async Task<List<JsonElement>> OrgRepositoriesAsync(string org, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/_apis/git/repositories?api-version={ApiVersion}", pat, ct));
+
+    /// <summary>Árbol completo (sólo rutas) de la rama por defecto de un repositorio.</summary>
+    public async Task<List<JsonElement>> RepoTreeAsync(string org, string repoId, string pat, CancellationToken ct)
+        => Values(await GetAsync(
+            $"{Core(org)}/_apis/git/repositories/{Esc(repoId)}/items?recursionLevel=Full&scopePath=%2F&api-version={ApiVersion}",
+            pat, ct));
+
+    /// <summary>Contenido de un fichero de la rama por defecto.</summary>
+    public async Task<string> RepoFileAsync(string org, string repoId, string path, string pat, CancellationToken ct)
+        => await GetTextAsync(
+            $"{Core(org)}/_apis/git/repositories/{Esc(repoId)}/items?path={Esc(path)}&api-version={ApiVersion}",
+            pat, ct, maxChars: 200_000);
+
+    /// <summary>Despliegues de Releases clásicas (uno por entorno e intento), del más reciente al más antiguo.</summary>
+    public async Task<List<JsonElement>> DeploymentsAsync(string org, string project, string pat, CancellationToken ct,
+        int top = 50, DateTime? minStartedTime = null)
+    {
+        var all = new List<JsonElement>();
+        string? token = null;
+        do
+        {
+            var url = $"{Vsrm(org)}/{Esc(project)}/_apis/release/deployments?queryOrder=descending&$top={Math.Min(100, top - all.Count)}&api-version={ApiVersion}";
+            if (minStartedTime is not null) url += $"&minStartedTime={Esc(minStartedTime.Value.ToString("o"))}";
+            if (token is not null) url += $"&continuationToken={Esc(token)}";
+            var (body, headers) = await GetWithHeadersAsync(url, pat, ct);
+            var page = Values(body);
+            all.AddRange(page);
+            token = page.Count > 0 && headers.TryGetValues("x-ms-continuationtoken", out var v) ? v.FirstOrDefault() : null;
+        } while (!string.IsNullOrEmpty(token) && all.Count < top);
+        return all;
+    }
+
+    /// <summary>Ids de las definiciones de build YAML (processType=2) de un proyecto.</summary>
+    public async Task<HashSet<int>> YamlDefinitionIdsAsync(string org, string project, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/definitions?processType=2&$top=5000&api-version={ApiVersion}", pat, ct))
+            .Select(d => d.Int("id")).ToHashSet();
+
+    public Task<JsonElement> ReleaseAsync(string org, string project, int releaseId, string pat, CancellationToken ct)
+        => GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/releases/{releaseId}?api-version={ApiVersion}", pat, ct);
+
+    /// <summary>Log de una tarea de release. Sólo se aceptan URLs del propio vsrm de la organización.</summary>
+    public Task<string> ReleaseLogAsync(string org, string logUrl, string pat, CancellationToken ct)
+    {
+        if (!logUrl.StartsWith(Vsrm(org) + "/", StringComparison.OrdinalIgnoreCase))
+            throw new DevOpsException("URL de log no válida.");
+        return GetTextAsync(logUrl, pat, ct);
+    }
 
     public Task<JsonElement> BuildAsync(string org, string project, int buildId, string pat, CancellationToken ct)
         => GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/builds/{buildId}?api-version={ApiVersion}", pat, ct);
