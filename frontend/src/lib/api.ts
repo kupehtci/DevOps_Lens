@@ -70,6 +70,15 @@ export interface Repository {
   webUrl?: string; remoteUrl?: string; sshUrl?: string
 }
 
+export interface Tech {
+  name: string; version?: string | null; role: 'principal' | 'secundaria' | 'infra'; evidence: string
+  category: 'lang' | 'framework' | 'script' | 'infra'
+}
+export interface RepoTopology {
+  org: OrgRef; projectId?: string; projectName: string; repoId: string; repoName: string; branch?: string; webUrl?: string
+  size: number; fileCount: number; techs: Tech[]; error?: string | null; empty: boolean
+}
+
 export interface ServiceConnection {
   id: string; name: string; type: string; url?: string; description?: string; authScheme?: string; isReady: boolean
   isShared: boolean; owner?: string; createdBy?: string; target?: string; sharedWith: string[]; webUrl?: string

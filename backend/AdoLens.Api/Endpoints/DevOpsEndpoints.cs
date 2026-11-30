@@ -74,6 +74,9 @@ public static class DevOpsEndpoints
         g.MapGet("/analytics", (Guid? orgId, int? days, string? tz, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetAnalyticsAsync(p.UserId(), orgId, days ?? 7, tz, ct));
 
+        g.MapGet("/topology", (Guid? orgId, bool? refresh, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetTopologyAsync(p.UserId(), orgId, refresh ?? false, ct));
+
         g.MapGet("/service-connections", (Guid? orgId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetServiceConnectionsAsync(p.UserId(), orgId, ct));
 

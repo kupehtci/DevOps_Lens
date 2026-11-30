@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { Avatar, Button, Dropdown, DropdownItem, DropdownMenu, DropdownTrigger, Tooltip } from '@heroui/react'
-import { Activity, BarChart3, Building2, ChevronDown, FileSearch, FolderKanban, List, Plug, LayoutDashboard, LogOut, Moon, PlayCircle, Server, Sun, Users } from 'lucide-react'
+import { Activity, BarChart3, Building2, ChevronDown, FileSearch, FolderKanban, List, Network, Plug, LayoutDashboard, LogOut, Moon, PlayCircle, Server, Sun, Users } from 'lucide-react'
 import { useAuth, useTheme } from '../lib/context'
 import { OrgSelect } from './Shared'
 
@@ -14,6 +14,7 @@ const nav: NavItem[] = [
   {
     to: '/projects', label: 'Proyectos', icon: FolderKanban, children: [
       { to: '/projects', label: 'Listado', icon: List },
+      { to: '/projects/topology', label: 'Topología', icon: Network },
       { to: '/projects/files', label: 'Buscar ficheros', icon: FileSearch },
       { to: '/projects/service-connections', label: 'Service connections', icon: Plug },
     ],

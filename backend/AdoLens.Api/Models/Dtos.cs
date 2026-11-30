@@ -39,6 +39,12 @@ public record ServiceConnectionDto(string Id, string Name, string Type, string? 
 public record ProjectConnectionsDto(OrgRef Org, string ProjectId, string ProjectName, string? ProjectUrl,
     List<ServiceConnectionDto> Connections, string? Error);
 
+// ---------- Topología (tecnologías por repositorio) ----------
+/// <summary>Role: principal | secundaria | infra. Category: lang | framework | script | infra.</summary>
+public record TechDto(string Name, string? Version, string? Role, string Evidence, string Category);
+public record RepoTopologyDto(OrgRef Org, string? ProjectId, string ProjectName, string RepoId, string RepoName,
+    string? Branch, string? WebUrl, long Size, int FileCount, List<TechDto> Techs, string? Error, bool Empty);
+
 // ---------- Agentes ----------
 public record AgentPoolDto(OrgRef Org, int Id, string Name, bool IsHosted, List<AgentDto> Agents,
     List<JobRequestDto> Jobs);

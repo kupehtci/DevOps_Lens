@@ -112,6 +112,50 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
             .OrderBy(r => r.IsDisabled).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList());
     }
 
+    // ---------------------------------------------------------------- topología
+
+    /// <summary>
+    /// Tecnologías de cada repositorio. Reutiliza el índice de rutas de "Buscar ficheros" y sólo lee unos pocos
+    /// ficheros clave por repo; su contenido se cachea por objectId (inmutable), así que tras un cambio sólo se
+    /// vuelve a leer lo que ha cambiado.
+    /// </summary>
+    public async Task<Aggregated<RepoTopologyDto>> GetTopologyAsync(Guid userId, Guid? orgId, bool refresh, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        if (refresh)
+            foreach (var o in orgs) { cache.Remove($"repoindex:{K(o.Ref.Id)}"); cache.Remove($"topology:{K(o.Ref.Id)}"); }
+
+        return await ForEachOrgAsync<RepoTopologyDto>(orgs, o => Cached($"topology:{K(o.Ref.Id)}", TimeSpan.FromMinutes(30), async () =>
+        {
+            var index = await RepoIndexOfAsync(o, ct);
+            var list = await ParallelSelect<RepoIndex, RepoTopologyDto>(index, MaxParallelPerOrg, async r =>
+            {
+                RepoTopologyDto Make(List<TechDto> techs, string? error) => new(o.Ref, r.ProjectId, r.ProjectName, r.Id, r.Name,
+                    r.Branch, r.WebUrl, r.Size, r.Files.Length, techs, error, r.Skipped);
+                if (r.Skipped || r.Error is not null) return [Make([], r.Error)];
+
+                async Task<string?> Read(string path)
+                {
+                    if (r.Blobs is null || !r.Blobs.TryGetValue(path, out var oid)) return null;
+                    try
+                    {
+                        return await Cached($"blob:{o.Ref.Id}:{oid}", TimeSpan.FromHours(12),
+                            () => client.RepoFileAsync(o.Ref.Name, r.Id, path, o.Pat, ct));
+                    }
+                    catch (DevOpsException) { return null; }
+                }
+                try { return [Make(await TechDetector.DetectAsync(r.Files, Read), null)]; }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    log.LogWarning(ex, "Error detectando tecnologías en {Repo}", r.Name);
+                    return [Make([], "No se pudo analizar el repositorio.")];
+                }
+            }, ct);
+            return (IEnumerable<RepoTopologyDto>)list
+                .OrderBy(x => x.ProjectName, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.RepoName, StringComparer.OrdinalIgnoreCase).ToList();
+        }));
+    }
+
     // ---------------------------------------------------------------- service connections
 
     public async Task<Aggregated<ProjectConnectionsDto>> GetServiceConnectionsAsync(Guid userId, Guid? orgId, CancellationToken ct)
@@ -158,8 +202,9 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
 
     // ---------------------------------------------------------------- búsqueda de ficheros
 
+    /// <summary>Blobs: objectId de los ficheros clave (TechDetector.IsKeyFile) para leer su contenido con caché inmutable.</summary>
     private record RepoIndex(string Id, string Name, string? ProjectId, string ProjectName, string? Branch, string? WebUrl,
-        string[] Files, string? Error, bool Skipped);
+        string[] Files, string? Error, bool Skipped, long Size = 0, Dictionary<string, string>? Blobs = null);
     private record OrgSearch(List<FileMatchDto> Matches, int Scanned, int Skipped, List<string> RepoErrors);
 
     private const int MaxFilesPerRepo = 50_000;
@@ -179,17 +224,19 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
             {
                 var id = r.Str("id") ?? "";
                 var branch = r.Str("defaultBranch")?.Replace("refs/heads/", "");
-                RepoIndex Make(string[] files, string? error, bool skipped) => new(id, r.Str("name") ?? "",
-                    r.Str("project", "id"), r.Str("project", "name") ?? "", branch, r.Str("webUrl"), files, error, skipped);
+                RepoIndex Make(string[] files, string? error, bool skipped, Dictionary<string, string>? blobs = null) => new(id, r.Str("name") ?? "",
+                    r.Str("project", "id"), r.Str("project", "name") ?? "", branch, r.Str("webUrl"), files, error, skipped,
+                    r.Long("size"), blobs);
 
                 if (r.Bool("isDisabled") || branch is null) return [Make([], null, true)];
                 try
                 {
-                    var files = (await client.RepoTreeAsync(o.Ref.Name, id, o.Pat, ct))
-                        .Where(i => !i.Bool("isFolder") && i.Str("gitObjectType") != "tree")
-                        .Select(i => i.Str("path")).Where(p => p is not null).Select(p => p!)
-                        .Take(MaxFilesPerRepo).ToArray();
-                    return [Make(files, null, false)];
+                    var items = (await client.RepoTreeAsync(o.Ref.Name, id, o.Pat, ct))
+                        .Where(i => !i.Bool("isFolder") && i.Str("gitObjectType") != "tree" && i.Str("path") is not null)
+                        .Take(MaxFilesPerRepo).ToList();
+                    var blobs = items.Where(i => TechDetector.IsKeyFile(i.Str("path")!) && i.Str("objectId") is not null)
+                        .Take(500).ToDictionary(i => i.Str("path")!, i => i.Str("objectId")!);
+                    return [Make(items.Select(i => i.Str("path")!).ToArray(), null, false, blobs)];
                 }
                 catch (DevOpsException ex) { return [Make([], ex.Message, false)]; }
             }, ct);
