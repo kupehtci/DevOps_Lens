@@ -100,6 +100,18 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
         return await ForEachOrgAsync<ProjectDto>(orgs, async o => await ProjectsOfAsync(o, ct));
     }
 
+    public async Task<List<RepositoryDto>?> GetRepositoriesAsync(Guid userId, Guid orgId, string projectId, CancellationToken ct)
+    {
+        var o = (await LoadOrgsAsync(userId, orgId, ct)).FirstOrDefault();
+        if (o is null) return null;
+        return await Cached($"repos:{K(o.Ref.Id)}:{projectId}", TimeSpan.FromMinutes(5), async () =>
+            (await client.RepositoriesAsync(o.Ref.Name, projectId, o.Pat, ct))
+            .Select(r => new RepositoryDto(r.Str("id") ?? "", r.Str("name") ?? "",
+                r.Str("defaultBranch")?.Replace("refs/heads/", ""), r.Long("size"), r.Bool("isDisabled"), r.Bool("isFork"),
+                r.Str("webUrl"), r.Str("remoteUrl"), r.Str("sshUrl")))
+            .OrderBy(r => r.IsDisabled).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
     // ---------------------------------------------------------------- agentes
 
     private Task<List<AgentPoolDto>> PoolsOfAsync(OrgCtx o, CancellationToken ct)

@@ -23,6 +23,9 @@ public record OrgError(OrgRef Org, string Message);
 public record ProjectDto(OrgRef Org, string Id, string Name, string? Description, string? State,
     string? Visibility, DateTime? LastUpdateTime, string Url);
 
+public record RepositoryDto(string Id, string Name, string? DefaultBranch, long Size, bool IsDisabled, bool IsFork,
+    string? WebUrl, string? RemoteUrl, string? SshUrl);
+
 // ---------- Agentes ----------
 public record AgentPoolDto(OrgRef Org, int Id, string Name, bool IsHosted, List<AgentDto> Agents,
     List<JobRequestDto> Jobs);

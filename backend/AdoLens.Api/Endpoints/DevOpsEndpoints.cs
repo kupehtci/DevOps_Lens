@@ -49,6 +49,18 @@ public static class DevOpsEndpoints
         g.MapGet("/analytics", (Guid? orgId, int? days, string? tz, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetAnalyticsAsync(p.UserId(), orgId, days ?? 7, tz, ct));
 
+        g.MapGet("/projects/{orgId:guid}/{projectId}/repos", async (Guid orgId, string projectId, ClaimsPrincipal p,
+            DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var repos = await s.GetRepositoriesAsync(p.UserId(), orgId, projectId, ct);
+                return repos is null ? Results.NotFound() : Results.Ok(repos);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
         g.MapGet("/projects/{orgId:guid}/{projectId}/admins", async (Guid orgId, string projectId, ClaimsPrincipal p,
             DevOpsService s, CancellationToken ct) =>
         {

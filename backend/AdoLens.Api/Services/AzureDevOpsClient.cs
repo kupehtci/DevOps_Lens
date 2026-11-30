@@ -154,6 +154,9 @@ public partial class AzureDevOpsClient(HttpClient http)
         return Values(await GetAsync(url, pat, ct));
     }
 
+    public async Task<List<JsonElement>> RepositoriesAsync(string org, string project, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/git/repositories?api-version={ApiVersion}", pat, ct));
+
     public Task<JsonElement> BuildAsync(string org, string project, int buildId, string pat, CancellationToken ct)
         => GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/builds/{buildId}?api-version={ApiVersion}", pat, ct);
 

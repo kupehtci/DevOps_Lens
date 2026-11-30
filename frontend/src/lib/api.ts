@@ -65,6 +65,11 @@ export interface Project {
   lastUpdateTime?: string; url: string
 }
 
+export interface Repository {
+  id: string; name: string; defaultBranch?: string; size: number; isDisabled: boolean; isFork: boolean
+  webUrl?: string; remoteUrl?: string; sshUrl?: string
+}
+
 export interface JobRequest {
   requestId: number; planType?: string; definitionName?: string; ownerName?: string; url?: string
   agentName?: string; queueTime?: string; assignTime?: string; finishTime?: string; result?: string
