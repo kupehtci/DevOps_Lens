@@ -226,7 +226,7 @@ function OrgUserPicker({ orgId, already, onPick, onClose }: {
   const selectable = rows.filter((u) => !taken.has(u.descriptor!))
   const allOn = selectable.length > 0 && selectable.every((u) => sel.has(u.descriptor!))
   const setMany = (us: DevOpsUser[], on: boolean) => {
-    const n = new Set(sel); us.forEach((u) => (on ? n.add(u.descriptor!) : n.delete(u.descriptor!))); setSel(n)
+    setSel((prev) => { const n = new Set(prev); us.forEach((u) => (on ? n.add(u.descriptor!) : n.delete(u.descriptor!))); return n })
   }
   const [limit, setLimit] = useState(200)
 
@@ -370,7 +370,13 @@ function ProjectGroupPicker({ orgId, onChange }: { orgId: string; onChange: (t: 
       </div>
 
       <div>
-        <div className="mb-2 text-small text-default-500">Grupos {sel.size > 1 && '(por nombre, en todos los proyectos marcados que lo tengan)'}</div>
+        <div className="mb-2 flex items-center gap-3 text-small text-default-500">
+          <span className="flex-1">Grupos {sel.size > 1 && '(por nombre, en todos los proyectos marcados que lo tengan)'}</span>
+          {byName.length > 0 && <>
+            <button type="button" className="text-tiny text-primary" onClick={() => setNames(new Set(byName.map(([n]) => n)))}>Todos</button>
+            <button type="button" className="text-tiny" onClick={() => setNames(new Set())}>Ninguno</button>
+          </>}
+        </div>
         <div className="max-h-80 overflow-auto rounded-medium border border-default-200 p-1">
           {sel.size === 0 && <div className="p-2 text-small text-default-500">Marca uno o varios proyectos.</div>}
           {groupsQ.isFetching && <Loading />}
@@ -768,27 +774,47 @@ function CloneFlow({ orgId }: { orgId: string }) {
 function RemoveFlow({ orgId }: { orgId: string }) {
   const [who, setWho] = useState<Picked[]>([])
   const [sel, setSel] = useState<Set<string>>(new Set())
-  const groups = useSubjectGroups(orgId, who[0]?.key)
+  const [targets, setTargets] = useState<AccessTarget[]>([])
+  const [mode, setMode] = useState<'project' | 'person'>('project')
+  // Con una sola persona se pueden ver sus grupos; con varias se eligen proyectos y grupos.
+  const byPerson = who.length === 1 && mode === 'person'
+  const groups = useSubjectGroups(orgId, byPerson ? who[0]?.key : undefined)
   const plan = usePlan(orgId)
   const reset = plan.reset
   useEffect(() => { setSel(new Set()) }, [groups.data])
-  useEffect(() => { reset() }, [who, sel, reset])
+  // Al cambiar de modo el selector de proyectos se vuelve a montar vacío: no arrastrar su selección anterior.
+  useEffect(() => { setTargets([]) }, [byPerson])
+  useEffect(() => { reset() }, [who, sel, targets, mode, reset])
+  const finalTargets = byPerson ? toTargets(groups.data ?? [], sel) : targets
 
   return (
     <div className="flex flex-col gap-4">
-      <Step n={1} title="¿A quién?" hint="Usuario o grupo de Entra ID">
-        <SubjectPicker orgId={orgId} value={who} onChange={setWho} single />
+      <Step n={1} title="¿A quién?" hint="Uno o varios usuarios o grupos de Entra ID">
+        <SubjectPicker orgId={orgId} value={who} onChange={setWho} allowPaste />
       </Step>
       {who.length > 0 && (
-        <Step n={2} title="¿De qué grupos lo quitamos?" hint="Sólo pertenencias directas; las heredadas se gestionan en su grupo">
-          {groups.isLoading && <Loading />}
-          {groups.error && <Alert color="danger" variant="faded" title={(groups.error as Error).message} />}
-          {groups.data && (groups.data.length === 0
-            ? <div className="text-small text-default-500">No es miembro directo de ningún grupo de proyecto.</div>
-            : <GroupChecklist groups={groups.data} selected={sel} onChange={setSel} />)}
-          <div className="mt-3 flex justify-end">
-            <PlanButton disabled={!sel.size} pending={plan.isPending} error={plan.error}
-              onPress={() => plan.mutate({ action: 'remove', subjects: who.map((s) => s.key), targets: toTargets(groups.data ?? [], sel) })} />
+        <Step n={2} title="¿De qué grupos los quitamos?" hint="Sólo pertenencias directas; a quien no sea miembro no se le hace nada">
+          {who.length === 1 && (
+            <Tabs size="sm" aria-label="Cómo elegir los grupos" className="mb-3" selectedKey={mode} onSelectionChange={(k) => setMode(k as 'project' | 'person')}>
+              <Tab key="project" title="Por proyecto" />
+              <Tab key="person" title={`Grupos de ${who[0].name}`} />
+            </Tabs>
+          )}
+          {byPerson ? (
+            <>
+              {groups.isLoading && <Loading />}
+              {groups.error && <Alert color="danger" variant="faded" title={(groups.error as Error).message} />}
+              {groups.data && (groups.data.length === 0
+                ? <div className="text-small text-default-500">No es miembro directo de ningún grupo de proyecto.</div>
+                : <GroupChecklist groups={groups.data} selected={sel} onChange={setSel} />)}
+            </>
+          ) : <ProjectGroupPicker orgId={orgId} onChange={setTargets} />}
+          <div className="mt-3 flex items-center justify-between gap-3">
+            <span className="text-small text-default-500">
+              {finalTargets.length > 0 && `${plural(who.length, 'entrada', 'entradas')} × ${plural(finalTargets.length, 'grupo', 'grupos')}`}
+            </span>
+            <PlanButton disabled={!finalTargets.length} pending={plan.isPending} error={plan.error}
+              onPress={() => plan.mutate({ action: 'remove', subjects: who.map((s) => s.key), targets: finalTargets })} />
           </div>
         </Step>
       )}
