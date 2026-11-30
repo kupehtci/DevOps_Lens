@@ -70,6 +70,14 @@ export interface Repository {
   webUrl?: string; remoteUrl?: string; sshUrl?: string
 }
 
+export interface ServiceConnection {
+  id: string; name: string; type: string; url?: string; description?: string; authScheme?: string; isReady: boolean
+  isShared: boolean; owner?: string; createdBy?: string; target?: string; sharedWith: string[]; webUrl?: string
+}
+export interface ProjectConnections {
+  org: OrgRef; projectId: string; projectName: string; projectUrl?: string; connections: ServiceConnection[]; error?: string | null
+}
+
 export interface FileMatch {
   org: OrgRef; projectId?: string; projectName: string; repoId: string; repoName: string; branch?: string; path: string
   webUrl?: string; content?: string | null; contentTruncated: boolean; contentError?: string | null

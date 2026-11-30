@@ -198,6 +198,10 @@ public partial class AzureDevOpsClient(HttpClient http)
         => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/definitions?processType=2&$top=5000&api-version={ApiVersion}", pat, ct))
             .Select(d => d.Int("id")).ToHashSet();
 
+    /// <summary>Service connections de un proyecto (incluidas las que fallan al inicializarse).</summary>
+    public async Task<List<JsonElement>> ServiceEndpointsAsync(string org, string project, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/serviceendpoint/endpoints?includeFailed=true&api-version={ApiVersion}", pat, ct));
+
     public Task<JsonElement> ReleaseAsync(string org, string project, int releaseId, string pat, CancellationToken ct)
         => GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/releases/{releaseId}?api-version={ApiVersion}", pat, ct);
 

@@ -112,6 +112,50 @@ public class DevOpsService(AppDbContext db, PatProtector protector, AzureDevOpsC
             .OrderBy(r => r.IsDisabled).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList());
     }
 
+    // ---------------------------------------------------------------- service connections
+
+    public async Task<Aggregated<ProjectConnectionsDto>> GetServiceConnectionsAsync(Guid userId, Guid? orgId, CancellationToken ct)
+    {
+        var orgs = await LoadOrgsAsync(userId, orgId, ct);
+        return await ForEachOrgAsync<ProjectConnectionsDto>(orgs, o => Cached($"svcconn:{K(o.Ref.Id)}", TimeSpan.FromMinutes(5),
+            async () =>
+            {
+                var projects = await ProjectsOfAsync(o, ct);
+                var list = await ParallelSelect<ProjectDto, ProjectConnectionsDto>(projects, MaxParallelPerOrg, async p =>
+                {
+                    // Un proyecto sin permiso no debe tumbar al resto: el error se queda en su fila.
+                    try
+                    {
+                        var eps = (await client.ServiceEndpointsAsync(o.Ref.Name, p.Name, o.Pat, ct))
+                            .Select(e => MapEndpoint(o.Ref, p, e))
+                            .OrderBy(e => e.Type).ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToList();
+                        return [new ProjectConnectionsDto(o.Ref, p.Id, p.Name, p.Url, eps, null)];
+                    }
+                    catch (DevOpsException ex) { return [new ProjectConnectionsDto(o.Ref, p.Id, p.Name, p.Url, [], ex.Message)]; }
+                }, ct);
+                return (IEnumerable<ProjectConnectionsDto>)list.OrderBy(x => x.ProjectName, StringComparer.OrdinalIgnoreCase).ToList();
+            }));
+    }
+
+    private static ServiceConnectionDto MapEndpoint(OrgRef org, ProjectDto p, JsonElement e)
+    {
+        var data = e.Prop("data");
+        // Destino legible según el tipo: suscripción de Azure, o la URL del servicio.
+        var target = data is { } d
+            ? d.Str("subscriptionName") is { } sub ? $"{sub}{(d.Str("scopeLevel") is "ManagementGroup" ? " (MG)" : "")}"
+              : d.Str("managementGroupName") ?? d.Str("registry") ?? d.Str("workspaceName")
+            : null;
+        var refs = e.Prop("serviceEndpointProjectReferences") is { ValueKind: JsonValueKind.Array } a
+            ? a.EnumerateArray().Select(r => r.Str("projectReference", "name")).Where(n => n is not null && n != p.Name)
+                .Select(n => n!).Distinct().ToList()
+            : new List<string>();
+        var id = e.Str("id") ?? "";
+        return new ServiceConnectionDto(id, e.Str("name") ?? "", e.Str("type") ?? "", e.Str("url"), e.Str("description"),
+            e.Str("authorization", "scheme"), e.Prop("isReady") is null || e.Bool("isReady"), e.Bool("isShared") || refs.Count > 0,
+            e.Str("owner"), e.Str("createdBy", "displayName"), target, refs,
+            $"{AzureDevOpsClient.Core(org.Name)}/{Uri.EscapeDataString(p.Name)}/_settings/adminservices?resourceId={id}");
+    }
+
     // ---------------------------------------------------------------- búsqueda de ficheros
 
     private record RepoIndex(string Id, string Name, string? ProjectId, string ProjectName, string? Branch, string? WebUrl,

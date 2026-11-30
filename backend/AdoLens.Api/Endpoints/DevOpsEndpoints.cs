@@ -74,6 +74,9 @@ public static class DevOpsEndpoints
         g.MapGet("/analytics", (Guid? orgId, int? days, string? tz, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetAnalyticsAsync(p.UserId(), orgId, days ?? 7, tz, ct));
 
+        g.MapGet("/service-connections", (Guid? orgId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
+            => s.GetServiceConnectionsAsync(p.UserId(), orgId, ct));
+
         g.MapGet("/files/search", async (string? pattern, Guid? orgId, bool? content, bool? refresh, ClaimsPrincipal p,
             DevOpsService s, CancellationToken ct) =>
         {

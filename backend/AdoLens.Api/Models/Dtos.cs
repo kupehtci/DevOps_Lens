@@ -32,6 +32,13 @@ public record FileMatchDto(OrgRef Org, string? ProjectId, string ProjectName, st
 public record FileSearchDto(List<FileMatchDto> Items, List<OrgError> Errors, int ReposScanned, int ReposSkipped,
     List<string> RepoErrors, bool Truncated, bool ContentSkipped);
 
+// ---------- Service connections ----------
+public record ServiceConnectionDto(string Id, string Name, string Type, string? Url, string? Description,
+    string? AuthScheme, bool IsReady, bool IsShared, string? Owner, string? CreatedBy, string? Target,
+    List<string> SharedWith, string? WebUrl);
+public record ProjectConnectionsDto(OrgRef Org, string ProjectId, string ProjectName, string? ProjectUrl,
+    List<ServiceConnectionDto> Connections, string? Error);
+
 // ---------- Agentes ----------
 public record AgentPoolDto(OrgRef Org, int Id, string Name, bool IsHosted, List<AgentDto> Agents,
     List<JobRequestDto> Jobs);
