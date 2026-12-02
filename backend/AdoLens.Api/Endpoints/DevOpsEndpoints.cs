@@ -128,6 +128,81 @@ public static class DevOpsEndpoints
             }
         });
 
+        // ---- Lanzar / cancelar ejecuciones (escriben en Azure DevOps) ----
+        g.MapGet("/pipelines/{orgId:guid}/{projectId}/{definitionId:int}/queue-info", async (Guid orgId, string projectId,
+            int definitionId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var d = await s.GetQueueInfoAsync(p.UserId(), orgId, projectId, definitionId, ct);
+                return d is null ? Results.NotFound() : Results.Ok(d);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
+        g.MapPost("/pipelines/{orgId:guid}/{projectId}/{definitionId:int}/runs", async (Guid orgId, string projectId,
+            int definitionId, AdoLens.Api.Models.QueueRunRequest req, ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var r = await s.QueueRunAsync(p.UserId(), orgId, projectId, definitionId, req, ct);
+                return r is null ? Results.NotFound() : Results.Ok(r);
+            }
+            catch (ArgumentException ex) { return Results.Problem(ex.Message, statusCode: 400); }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
+        g.MapPost("/runs/{orgId:guid}/{projectId}/{buildId:int}/cancel", async (Guid orgId, string projectId, int buildId,
+            ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try { return await s.CancelRunAsync(p.UserId(), orgId, projectId, buildId, ct) ? Results.NoContent() : Results.NotFound(); }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
+        // ---- Releases clásicas: crear, desplegar un entorno, cancelar su despliegue ----
+        g.MapGet("/releases/{orgId:guid}/{projectId}/definitions/{definitionId:int}/launch-info", async (Guid orgId, string projectId,
+            int definitionId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var d = await s.GetReleaseLaunchInfoAsync(p.UserId(), orgId, projectId, definitionId, ct);
+                return d is null ? Results.NotFound() : Results.Ok(d);
+            }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
+        g.MapPost("/releases/{orgId:guid}/{projectId}/definitions/{definitionId:int}/releases", async (Guid orgId, string projectId,
+            int definitionId, AdoLens.Api.Models.ReleaseCreateRequest req, ClaimsPrincipal p, DevOpsService s, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+            try
+            {
+                var r = await s.CreateReleaseAsync(p.UserId(), orgId, projectId, definitionId, req, ct);
+                return r is null ? Results.NotFound() : Results.Ok(r);
+            }
+            catch (ArgumentException ex) { return Results.Problem(ex.Message, statusCode: 400); }
+            catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+        });
+
+        foreach (var (action, deploy) in new[] { ("deploy", true), ("cancel", false) })
+            g.MapPost($"/releases/{{orgId:guid}}/{{projectId}}/{{releaseId:int}}/{{environmentId:int}}/{action}", async (Guid orgId,
+                string projectId, int releaseId, int environmentId, AdoLens.Api.Models.ReleaseDeployRequest? req, ClaimsPrincipal p,
+                DevOpsService s, CancellationToken ct) =>
+            {
+                if (!Guid.TryParse(projectId, out _)) return Results.BadRequest();
+                try
+                {
+                    return await s.SetReleaseEnvironmentAsync(p.UserId(), orgId, projectId, releaseId, environmentId, deploy, req?.Comment, ct)
+                        ? Results.NoContent() : Results.NotFound();
+                }
+                catch (ArgumentException ex) { return Results.Problem(ex.Message, statusCode: 400); }
+                catch (DevOpsException ex) { return Results.Problem(ex.Message, statusCode: 502); }
+            });
+
         g.MapGet("/users", (Guid? orgId, ClaimsPrincipal p, DevOpsService s, CancellationToken ct)
             => s.GetUsersAsync(p.UserId(), orgId, ct));
 

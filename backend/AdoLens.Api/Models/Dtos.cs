@@ -151,3 +151,29 @@ public record AccessBatchDto(Guid Id, Guid OrgId, string OrgName, string Kind, D
     Guid? UndoOfBatchId, int Done, int Already, int Failed, List<AccessOpDto> Operations);
 
 public record SubjectGroupDto(string GroupDescriptor, string GroupName, string? ProjectId, string ProjectName, string? Description);
+
+// ---------- Lanzar / cancelar ejecuciones ----------
+public record QueueVariableDto(string Name, string? Value, bool IsSecret);
+/// <summary>Parámetro de plantilla YAML (sólo tipos escalares: string, number, boolean).</summary>
+public record QueueParameterDto(string Name, string? DisplayName, string Type, string? Default, List<string> Values);
+public record QueueInfoDto(int DefinitionId, string Name, string Kind, string? RepositoryName, string? RepositoryType,
+    string? DefaultBranch, List<string> Branches, List<QueueVariableDto> Variables, List<QueueParameterDto> Parameters,
+    List<string> ComplexParameters, string? QueueStatus, List<string> Warnings);
+public record QueueRunRequest(string? Branch, Dictionary<string, string>? Variables, Dictionary<string, string>? Parameters);
+public record QueueResultDto(int BuildId, string? BuildNumber, string? Url);
+
+// ---- Lanzar / desplegar / cancelar Releases clásicas ----
+/// <summary>Entorno de la definición. Trigger: release (al crear la release), after (tras otro entorno), manual.</summary>
+public record ReleaseLaunchEnvDto(int Id, string Name, int Rank, string Trigger, List<string> After);
+public record ReleaseArtifactVersionDto(string Id, string Name, string? Branch);
+public record ReleaseLaunchArtifactDto(string Alias, string Type, bool IsPrimary, string? SourceName,
+    ReleaseArtifactVersionDto? DefaultVersion, List<ReleaseArtifactVersionDto> Versions, string? Error);
+public record ReleaseInstanceEnvDto(int Id, int DefinitionEnvironmentId, string Name, string Status);
+public record ReleaseInstanceDto(int Id, string Name, DateTime? CreatedOn, string? CreatedBy, List<ReleaseInstanceEnvDto> Environments);
+public record ReleaseLaunchInfoDto(int DefinitionId, string Name, List<ReleaseLaunchEnvDto> Environments,
+    List<ReleaseLaunchArtifactDto> Artifacts, List<QueueVariableDto> Variables, List<ReleaseInstanceDto> Recent, List<string> Warnings);
+/// <summary>Artifacts: alias → id de la versión (vacío = versión por defecto). DeployEnvironments: ids de entorno de la definición.</summary>
+public record ReleaseCreateRequest(string? Description, Dictionary<string, string>? Artifacts, Dictionary<string, string>? Variables,
+    List<int>? DeployEnvironments);
+public record ReleaseCreateResultDto(int ReleaseId, string? Name, string? Url, int? EnvironmentId, List<string> Warnings);
+public record ReleaseDeployRequest(string? Comment);

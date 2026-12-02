@@ -3,14 +3,16 @@ import { useQuery } from '@tanstack/react-query'
 import { Button, Chip, Input, Pagination, Spinner, Switch, Tooltip } from '@heroui/react'
 import { RelationsMap } from '../components/PipelineRelations'
 import {
-  AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, FileCode2, Folder,
-  GitBranch, GitMerge, Loader2, PauseCircle, Rocket, Search, ShieldAlert, XCircle,
+  ChevronDown, ChevronRight, FileCode2, Folder,
+  GitBranch, GitMerge, PauseCircle, Play, Rocket, Search, ShieldAlert, XCircle,
 } from 'lucide-react'
-import { api, withOrg, type Aggregated, type BuildPipeline, type OrgRef, type Project, type ProjectPipelines, type ReleaseEnvStatus, type ReleasePipeline } from '../lib/api'
+import { api, withOrg, type Aggregated, type BuildPipeline, type OrgRef, type Project, type ProjectPipelines, type ReleasePipeline } from '../lib/api'
 import { useOrgFilter } from '../lib/context'
 import { timeAgo } from '../lib/format'
 import { Empty, ErrorsBanner, Loading, OrgChip, PageHeader, RefreshButton, ResultChip } from '../components/Shared'
 import { KindChip, useOpenRun } from '../components/RunDetails'
+import { CancelRunButton, LaunchRunModal, isActiveEnv, isActiveRun } from '../components/RunControls'
+import { ActiveEnvCancels, EnvChip, LaunchReleaseModal } from '../components/ReleaseControls'
 
 const PAGE = 30
 
@@ -84,6 +86,9 @@ function usePipelines(org: OrgRef, projectId: string) {
     queryKey: ['project-pipelines', org.id, projectId],
     queryFn: () => api.get<ProjectPipelines>(`/api/projects/${org.id}/${projectId}/pipelines`),
     staleTime: 60_000,
+    // Mientras haya ejecuciones en cola o en curso se refresca para ver cómo terminan.
+    refetchInterval: (q) => (q.state.data?.builds.some((b) => isActiveRun(b.latestRun?.status))
+      || q.state.data?.releases.some((r) => r.environments.some((e) => isActiveEnv(e.status))) ? 10_000 : false),
   })
 }
 
@@ -147,13 +152,19 @@ const FolderTag = ({ folder }: { folder?: string | null }) => folder
 
 function BuildTable({ org, projectId, rows }: { org: OrgRef; projectId: string; rows: BuildPipeline[] }) {
   const openRun = useOpenRun()
+  const [launch, setLaunch] = useState<BuildPipeline | null>(null)
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[760px] text-left text-small">
+      {launch && (
+        <LaunchRunModal org={org} projectId={projectId} definitionId={launch.id} name={launch.name} onClose={() => setLaunch(null)}
+          onLaunched={(r) => { setLaunch(null); openRun({ org, projectId, buildId: r.buildId }) }} />
+      )}
+      <table className="w-full min-w-[880px] text-left text-small">
         <thead>
           <tr className="text-tiny text-default-500">
             <th className="py-1 pr-3 font-semibold">PIPELINE</th><th className="py-1 pr-3 font-semibold">DEFINICIÓN</th>
             <th className="py-1 pr-3 font-semibold">ÚLTIMA EJECUCIÓN</th><th className="py-1 pr-3 font-semibold">RAMA / LANZADA POR</th>
+            <th className="sticky right-0 bg-content1 py-1 pl-3 text-right font-semibold">ACCIONES</th>
           </tr>
         </thead>
         <tbody>
@@ -191,6 +202,19 @@ function BuildTable({ org, projectId, rows }: { org: OrgRef; projectId: string; 
                   {r?.branch && <div className="flex items-center gap-1"><GitBranch size={11} />{r.branch}</div>}
                   {r?.requestedFor && <div className="text-default-500">{r.requestedFor}</div>}
                 </td>
+                <td className="sticky right-0 bg-content1 py-2 pl-3 shadow-[-8px_0_8px_-8px_rgba(0,0,0,0.25)]">
+                  <div className="flex justify-end gap-1.5">
+                    {r && isActiveRun(r.status) && (
+                      <CancelRunButton org={org} projectId={projectId} buildId={r.id} compact label={`${b.name} #${r.buildNumber ?? r.id}`} />
+                    )}
+                    <Tooltip content={b.queueStatus === 'disabled' ? 'La pipeline está deshabilitada' : 'Lanzar una ejecución'}>
+                      <span>
+                        <Button size="sm" variant="flat" color="primary" startContent={<Play size={13} />} isDisabled={b.queueStatus === 'disabled'}
+                          onPress={() => setLaunch(b)}>Ejecutar</Button>
+                      </span>
+                    </Tooltip>
+                  </div>
+                </td>
               </tr>
             )
           })}
@@ -200,44 +224,21 @@ function BuildTable({ org, projectId, rows }: { org: OrgRef; projectId: string; 
   )
 }
 
-/** Estado de un entorno: icono + texto, nunca sólo color. */
-const ENV: Record<string, { label: string; cls: string; icon: ReactNode }> = {
-  succeeded: { label: 'Correcto', cls: 'bg-success-50 text-success-700 dark:text-success', icon: <CheckCircle2 size={12} /> },
-  rejected: { label: 'Fallido', cls: 'bg-danger-50 text-danger-700 dark:text-danger', icon: <XCircle size={12} /> },
-  partiallySucceeded: { label: 'Parcial', cls: 'bg-warning-50 text-warning-700 dark:text-warning', icon: <AlertTriangle size={12} /> },
-  inProgress: { label: 'En curso', cls: 'bg-primary-50 text-primary-700 dark:text-primary', icon: <Loader2 size={12} className="animate-spin" /> },
-  queued: { label: 'En cola', cls: 'bg-default-100 text-default-600', icon: <Clock size={12} /> },
-  scheduled: { label: 'Programado', cls: 'bg-default-100 text-default-600', icon: <Clock size={12} /> },
-  canceled: { label: 'Cancelado', cls: 'bg-default-100 text-default-600', icon: <Ban size={12} /> },
-  notStarted: { label: 'Sin desplegar', cls: 'border border-dashed border-default-300 text-default-400', icon: <CircleDashed size={12} /> },
-}
-
-function EnvChip({ org, projectId, env }: { org: OrgRef; projectId: string; env: ReleaseEnvStatus }) {
-  const openRun = useOpenRun()
-  const m = ENV[env.status] ?? ENV.notStarted
-  const can = !!env.releaseId && env.environmentId > 0
-  const body = (
-    <span className={`inline-flex items-center gap-1 rounded-small px-1.5 py-0.5 text-tiny ${m.cls} ${can ? 'cursor-pointer hover:opacity-80' : ''}`}>
-      {m.icon}<span className="font-medium">{env.name}</span>
-    </span>
-  )
-  return (
-    <Tooltip content={<div className="text-tiny"><b>{env.name}</b>: {m.label}{env.releaseName && <> · {env.releaseName}</>}{env.when && <> · {timeAgo(env.when)}</>}</div>}>
-      {can
-        ? <button type="button" aria-label={`${env.name}: ${m.label}`} onClick={() => openRun({ org, projectId, releaseId: env.releaseId!, environmentId: env.environmentId })}>{body}</button>
-        : body}
-    </Tooltip>
-  )
-}
-
 function ReleaseTable({ org, projectId, rows }: { org: OrgRef; projectId: string; rows: ReleasePipeline[] }) {
+  const openRun = useOpenRun()
+  const [launch, setLaunch] = useState<ReleasePipeline | null>(null)
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[760px] text-left text-small">
+      {launch && (
+        <LaunchReleaseModal org={org} projectId={projectId} definitionId={launch.id} name={launch.name} onClose={() => setLaunch(null)}
+          onOpen={(releaseId, environmentId) => { setLaunch(null); openRun({ org, projectId, releaseId, environmentId }) }} />
+      )}
+      <table className="w-full min-w-[880px] text-left text-small">
         <thead>
           <tr className="text-tiny text-default-500">
             <th className="py-1 pr-3 font-semibold">RELEASE</th><th className="py-1 pr-3 font-semibold">ENTORNOS (ÚLTIMO DESPLIEGUE)</th>
             <th className="py-1 pr-3 font-semibold">ÚLTIMA RELEASE</th>
+            <th className="sticky right-0 bg-content1 py-1 pl-3 text-right font-semibold">ACCIONES</th>
           </tr>
         </thead>
         <tbody>
@@ -270,11 +271,19 @@ function ReleaseTable({ org, projectId, rows }: { org: OrgRef; projectId: string
                   </>
                 ) : <span className="text-default-400">Sin releases recientes</span>}
               </td>
+              <td className="sticky right-0 bg-content1 py-2 pl-3 shadow-[-8px_0_8px_-8px_rgba(0,0,0,0.25)]">
+                <div className="flex justify-end gap-1.5">
+                  <ActiveEnvCancels org={org} projectId={projectId} release={r} />
+                  <Tooltip content="Crear una release o desplegar / cancelar entornos">
+                    <Button size="sm" variant="flat" color="secondary" startContent={<Play size={13} />} onPress={() => setLaunch(r)}>Desplegar</Button>
+                  </Tooltip>
+                </div>
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
-      <p className="mt-2 text-tiny text-default-400">Pulsa un entorno para ver el detalle y los logs de su último despliegue.</p>
+      <p className="mt-2 text-tiny text-default-400">Pulsa un entorno para ver el detalle y los logs de su último despliegue; «Desplegar» crea una release o despliega una existente.</p>
     </div>
   )
 }

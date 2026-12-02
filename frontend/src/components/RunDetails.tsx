@@ -11,6 +11,7 @@ import { api, type LogTail, type OrgRef, type Run, type RunDetails, type RunKind
 import { branch, duration, timeAgo } from '../lib/format'
 import { Loading, OrgChip, ResultChip } from './Shared'
 import { ProjectAdmins } from './ProjectAdmins'
+import { CancelRunButton, isActiveRun } from './RunControls'
 
 /** Build (buildId) o despliegue de release (releaseId + environmentId). */
 export interface RunTarget { org: OrgRef; projectId: string; buildId?: number; releaseId?: number; environmentId?: number }
@@ -120,6 +121,13 @@ function RunDetailsPanel({ target }: { target: RunTarget }) {
           <Button as="a" href={run.url} target="_blank" rel="noreferrer" size="sm" variant="flat" endContent={<ExternalLink size={12} />}>
             Azure DevOps
           </Button>
+          {target.buildId && target.projectId && isActiveRun(run.status) && (
+            <CancelRunButton org={target.org} projectId={target.projectId} buildId={target.buildId} label={`${run.definitionName} #${run.buildNumber}`} />
+          )}
+          {target.releaseId && target.environmentId && target.projectId && (isActiveRun(run.status) || run.status === 'waitingApproval') && (
+            <CancelRunButton org={target.org} projectId={target.projectId} releaseId={target.releaseId} environmentId={target.environmentId}
+              label={`${run.buildNumber} → ${run.environmentName ?? ''}`} />
+          )}
         </div>
       </DrawerHeader>
 

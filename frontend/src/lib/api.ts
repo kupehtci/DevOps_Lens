@@ -225,3 +225,28 @@ export interface AccessBatch {
   undoOfBatchId?: string | null; done: number; already: number; failed: number; operations: AccessOp[]
 }
 export interface SubjectGroup { groupDescriptor: string; groupName: string; projectId?: string | null; projectName: string; description?: string | null }
+
+// ---------- Lanzar / cancelar ejecuciones ----------
+export interface QueueVariable { name: string; value?: string | null; isSecret: boolean }
+export interface QueueParameter { name: string; displayName?: string | null; type: string; default?: string | null; values: string[] }
+export interface QueueInfo {
+  definitionId: number; name: string; kind: 'yaml' | 'classic'; repositoryName?: string | null; repositoryType?: string | null
+  defaultBranch?: string | null; branches: string[]; variables: QueueVariable[]; parameters: QueueParameter[]
+  complexParameters: string[]; queueStatus?: string | null; warnings: string[]
+}
+export interface QueueResult { buildId: number; buildNumber?: string | null; url?: string | null }
+
+// ---- Releases clásicas: crear, desplegar, cancelar ----
+export interface ReleaseLaunchEnv { id: number; name: string; rank: number; trigger: 'release' | 'after' | 'manual'; after: string[] }
+export interface ReleaseArtifactVersion { id: string; name: string; branch?: string | null }
+export interface ReleaseLaunchArtifact {
+  alias: string; type: string; isPrimary: boolean; sourceName?: string | null
+  defaultVersion?: ReleaseArtifactVersion | null; versions: ReleaseArtifactVersion[]; error?: string | null
+}
+export interface ReleaseInstanceEnv { id: number; definitionEnvironmentId: number; name: string; status: string }
+export interface ReleaseInstance { id: number; name: string; createdOn?: string | null; createdBy?: string | null; environments: ReleaseInstanceEnv[] }
+export interface ReleaseLaunchInfo {
+  definitionId: number; name: string; environments: ReleaseLaunchEnv[]; artifacts: ReleaseLaunchArtifact[]
+  variables: QueueVariable[]; recent: ReleaseInstance[]; warnings: string[]
+}
+export interface ReleaseCreateResult { releaseId: number; name?: string | null; url?: string | null; environmentId?: number | null; warnings: string[] }

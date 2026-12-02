@@ -39,7 +39,7 @@ public partial class AzureDevOpsClient(HttpClient http)
         HttpMethod method, string url, string pat, object? body, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(method, url);
-        if (body is not null) req.Content = JsonContent.Create(body);
+        if (body is not null) req.Content = JsonContent.Create(body, options: JsonOpts);
         else if (method == HttpMethod.Put || method == HttpMethod.Post) req.Content = new ByteArrayContent([]);
         req.Headers.Authorization = new AuthenticationHeaderValue("Basic",
             Convert.ToBase64String(Encoding.ASCII.GetBytes(":" + pat)));
@@ -67,6 +67,11 @@ public partial class AzureDevOpsClient(HttpClient http)
         using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         return (doc.RootElement.Clone(), res.Headers);
     }
+
+    private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
 
     private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
 
@@ -170,10 +175,76 @@ public partial class AzureDevOpsClient(HttpClient http)
             pat, ct));
 
     /// <summary>Contenido de un fichero de la rama por defecto.</summary>
-    public async Task<string> RepoFileAsync(string org, string repoId, string path, string pat, CancellationToken ct)
+    public async Task<string> RepoFileAsync(string org, string repoId, string path, string pat, CancellationToken ct, string? branch = null)
         => await GetTextAsync(
-            $"{Core(org)}/_apis/git/repositories/{Esc(repoId)}/items?path={Esc(path)}&api-version={ApiVersion}",
+            $"{Core(org)}/_apis/git/repositories/{Esc(repoId)}/items?path={Esc(path)}&api-version={ApiVersion}"
+            + (branch is null ? "" : $"&versionDescriptor.version={Esc(branch)}&versionDescriptor.versionType=branch"),
             pat, ct, maxChars: 200_000);
+
+    // ---------------- Lanzar / cancelar ejecuciones ----------------
+
+    public Task<JsonElement> BuildDefinitionAsync(string org, string project, int definitionId, string pat, CancellationToken ct)
+        => GetAsync($"{Core(org)}/{Esc(project)}/_apis/build/definitions/{definitionId}?api-version={ApiVersion}", pat, ct);
+
+    /// <summary>Ramas de un repositorio Git (nombre sin refs/heads/).</summary>
+    public async Task<List<string>> BranchesAsync(string org, string project, string repoId, string pat, CancellationToken ct)
+        => Values(await GetAsync($"{Core(org)}/{Esc(project)}/_apis/git/repositories/{Esc(repoId)}/refs?filter=heads/&$top=1000&api-version={ApiVersion}", pat, ct))
+            .Select(r => r.Str("name")?.Replace("refs/heads/", "")).Where(n => !string.IsNullOrEmpty(n)).Select(n => n!).ToList();
+
+    /// <summary>Lanza una pipeline YAML (API de Pipelines: admite parámetros de plantilla).</summary>
+    public async Task<JsonElement> RunPipelineAsync(string org, string project, int pipelineId, string? branch,
+        Dictionary<string, string> templateParameters, Dictionary<string, string> variables, string pat, CancellationToken ct)
+        => (await SendAsync(HttpMethod.Post, $"{Core(org)}/{Esc(project)}/_apis/pipelines/{pipelineId}/runs?api-version={ApiVersion}", pat, new
+        {
+            resources = branch is null ? null : new { repositories = new { self = new { refName = "refs/heads/" + branch } } },
+            templateParameters,
+            variables = variables.ToDictionary(v => v.Key, v => new { value = v.Value }),
+        }, ct)).Body;
+
+    /// <summary>Encola una build clásica.</summary>
+    public async Task<JsonElement> QueueBuildAsync(string org, string project, int definitionId, string? branch,
+        Dictionary<string, string> variables, string pat, CancellationToken ct)
+        => (await SendAsync(HttpMethod.Post, $"{Core(org)}/{Esc(project)}/_apis/build/builds?api-version={ApiVersion}", pat, new
+        {
+            definition = new { id = definitionId },
+            sourceBranch = branch is null ? null : "refs/heads/" + branch,
+            parameters = variables.Count == 0 ? null : JsonSerializer.Serialize(variables),
+        }, ct)).Body;
+
+    /// <summary>Solicita la cancelación de una ejecución en cola o en curso.</summary>
+    public Task CancelBuildAsync(string org, string project, int buildId, string pat, CancellationToken ct)
+        => SendAsync(HttpMethod.Patch, $"{Core(org)}/{Esc(project)}/_apis/build/builds/{buildId}?api-version={ApiVersion}", pat,
+            new { status = "cancelling" }, ct);
+
+    public Task<JsonElement> ReleaseDefinitionAsync(string org, string project, int definitionId, string pat, CancellationToken ct)
+        => GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/definitions/{definitionId}?api-version={ApiVersion}", pat, ct);
+
+    /// <summary>Versiones disponibles (y la de por defecto) de cada artefacto de una definición de release.</summary>
+    public Task<JsonElement> ReleaseArtifactVersionsAsync(string org, string project, int definitionId, string pat, CancellationToken ct)
+        => GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/artifacts/versions?releaseDefinitionId={definitionId}&api-version=7.1-preview.1", pat, ct);
+
+    /// <summary>Últimas releases de una definición con el estado de sus entornos.</summary>
+    public async Task<List<JsonElement>> ReleasesOfDefinitionAsync(string org, string project, int definitionId, string pat, CancellationToken ct, int top = 10)
+        => Values(await GetAsync($"{Vsrm(org)}/{Esc(project)}/_apis/release/releases?definitionId={definitionId}&$top={top}&$expand=environments&queryOrder=descending&api-version={ApiVersion}", pat, ct));
+
+    /// <summary>Crea una release. Sin artefactos, Azure DevOps usa la versión por defecto de cada uno.</summary>
+    public async Task<JsonElement> CreateReleaseAsync(string org, string project, int definitionId, string? description,
+        List<(string Alias, string Id, string Name)>? artifacts, Dictionary<string, string> variables, string pat, CancellationToken ct)
+        => (await SendAsync(HttpMethod.Post, $"{Vsrm(org)}/{Esc(project)}/_apis/release/releases?api-version={ApiVersion}", pat, new
+        {
+            definitionId,
+            description,
+            isDraft = false,
+            reason = "manual",
+            artifacts = artifacts?.Select(a => new { alias = a.Alias, instanceReference = new { id = a.Id, name = a.Name } }).ToList(),
+            variables = variables.Count == 0 ? null : variables.ToDictionary(v => v.Key, v => new { value = v.Value }),
+        }, ct)).Body;
+
+    /// <summary>Cambia el estado de un entorno de una release: inProgress = desplegar, canceled = cancelar el despliegue.</summary>
+    public Task SetReleaseEnvironmentStatusAsync(string org, string project, int releaseId, int environmentId, string status,
+        string? comment, string pat, CancellationToken ct)
+        => SendAsync(HttpMethod.Patch, $"{Vsrm(org)}/{Esc(project)}/_apis/release/releases/{releaseId}/environments/{environmentId}?api-version=7.1-preview.7", pat,
+            new { status, comment = comment ?? "" }, ct);
 
     /// <summary>Despliegues de Releases clásicas (uno por entorno e intento), del más reciente al más antiguo.</summary>
     public async Task<List<JsonElement>> DeploymentsAsync(string org, string project, string pat, CancellationToken ct,
